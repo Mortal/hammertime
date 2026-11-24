@@ -9,22 +9,25 @@ updated list (or a JSON result) is printed on stdout.
 import json
 import os
 import re
+import shlex
 import subprocess
 import sys
 import textwrap
+from collections.abc import Iterable, Iterator, Sequence
 from dataclasses import dataclass
-from typing import Iterable, Iterator, Literal, NotRequired, TypedDict
+from typing import Annotated, Literal, NotRequired, TypedDict
 
-from cliparse import make_cliparser
+from cliparse import Pos, make_cliparser
 from hammertime import (
     git_amend_with_commit_msg,
     git_any_staged_changes,
     git_apply_cached_from_git_show,
-    git_apply_cached_unidiff_zero_from_str,
     git_apply_cached_recount,
+    git_apply_cached_unidiff_zero_from_str,
     git_commit_with_same_authorship,
     git_files_with_staged_changes,
     git_is_same,
+    git_ls_tree_mode,
     git_merge_file,
     git_rev_parse,
     git_rev_parse_head,
@@ -35,6 +38,8 @@ from hammertime import (
     git_show_commit_message,
     git_show_commit_subject,
     git_show_numstat,
+    git_update_index_blob,
+    git_write_empty_blob,
     git_write_tree,
 )
 
@@ -851,10 +856,10 @@ def run_tests() -> None:
         diff_a = "".join(difflib.unified_diff(v0, v1, "a/", "b/"))
         diff_b = "".join(difflib.unified_diff(v1, v2, "a/", "b/"))
         dummy_header = "diff --git dummy\nindex dummy\n"
-        # Apply the diff-splitter to obtain four patches p1,p2,p3,p4.
+        # Apply the diff-splitter to obtain four patches.
         a_lines = f"{dummy_header}{diff_a}".splitlines(True)
         b_lines = f"{dummy_header}{diff_b}".splitlines(True)
-        p1, p2, p3, p4 = split_diff(a_lines, b_lines)
+        splitres = split_diff(a_lines, b_lines)
         head = f"{dummy_header}--- a/\n+++ b/\n"
         # Apply the patches in order.
         result = v0
@@ -867,23 +872,23 @@ def run_tests() -> None:
         b_edits = list(opcodes_from_difflines(diff_parser(b_lines)))
         print("A:", "  ".join(e.range_str() for e in a_edits if not e.equal))
         print("B:", "  ".join(e.range_str() for e in b_edits if not e.equal))
-        if p1:
-            p1difflines = list(diff_parser(f"{head}{p1}".splitlines(True)))
+        if splitres.patch1:
+            p1difflines = list(diff_parser(f"{head}{splitres.patch1}".splitlines(True)))
             p1edits = list(opcodes_from_difflines(p1difflines))
             print("p1:", "  ".join(e.range_str() for e in p1edits if not e.equal))
             result = "".join(apply_patch(result, p1edits)).splitlines(True)
-        if p2:
-            p2difflines = list(diff_parser(f"{head}{p2}".splitlines(True)))
+        if splitres.patch2:
+            p2difflines = list(diff_parser(f"{head}{splitres.patch2}".splitlines(True)))
             p2edits = list(opcodes_from_difflines(p2difflines))
             print("p2:", "  ".join(e.range_str() for e in p2edits if not e.equal))
             result = "".join(apply_patch(result, p2edits)).splitlines(True)
-        if p3:
-            p3difflines = list(diff_parser(f"{head}{p3}".splitlines(True)))
+        if splitres.patch3:
+            p3difflines = list(diff_parser(f"{head}{splitres.patch3}".splitlines(True)))
             p3edits = list(opcodes_from_difflines(p3difflines))
             print("p3:", "  ".join(e.range_str() for e in p3edits if not e.equal))
             result = "".join(apply_patch(result, p3edits)).splitlines(True)
-        if p4:
-            p4difflines = list(diff_parser(f"{head}{p4}".splitlines(True)))
+        if splitres.patch4:
+            p4difflines = list(diff_parser(f"{head}{splitres.patch4}".splitlines(True)))
             p4edits = list(opcodes_from_difflines(p4difflines))
             print("p4:", "  ".join(e.range_str() for e in p4edits if not e.equal))
             result = "".join(apply_patch(result, p4edits)).splitlines(True)
@@ -891,9 +896,20 @@ def run_tests() -> None:
         assert result == v2
 
 
-def split_diff(
-    diff_a: Iterable[str], diff_b: Iterable[str]
-) -> tuple[str, str, str, str]:
+@dataclass(frozen=True)
+class SplitDiffResult:
+    """Result of split_diff(): the four re-appliable patches, plus raw hunks.
+
+    patch1,patch2,patch3,patch4: The four output patches, to be applied in order.
+    """
+
+    patch1: str
+    patch2: str
+    patch3: str
+    patch4: str
+
+
+def split_diff(diff_a: Iterable[str], diff_b: Iterable[str]) -> SplitDiffResult:
     """Reorder two sequential diffs (A then B) into four patches for a swap.
 
     Walks the two opcode streams in lockstep and assigns each non-equal hunk to
@@ -1059,7 +1075,7 @@ def split_diff(
     patch2 = "".join(e.patchlines() for e in out2)
     patch3 = "".join(e.patchlines() for e in out3)
     patch4 = "".join(e.patchlines() for e in out4)
-    return patch1, patch2, patch3, patch4
+    return SplitDiffResult(patch1, patch2, patch3, patch4)
 
 
 def htime_split_inner(
@@ -1069,6 +1085,8 @@ def htime_split_inner(
     secondfiles: list[str] | tuple[str, ...],
     bothfiles: list[str] | tuple[str, ...],
     conflictpaths: list[str] | tuple[str, ...],
+    firstsubj: str,
+    secondsubj: str,
 ) -> tuple[
     tuple[str, str] | None,
     tuple[str, str] | None,
@@ -1084,12 +1102,6 @@ def htime_split_inner(
     (commit_hash, subject) tuples into new todo lines; a slot is None if it had
     no content. HEAD/index are restored before returning.
     """
-    firstsubj = git_show_commit_subject(firstoid)
-    secondsubj = git_show_commit_subject(secondoid)
-    # This function moves HEAD around; resolve any relative revisions
-    # (e.g. "@^") to absolute oids up front so they stay valid throughout.
-    firstoid = git_rev_parse(firstoid) or firstoid
-    secondoid = git_rev_parse(secondoid) or secondoid
     onlyfirst = [path for path in firstfiles if path not in secondfiles]
     onlysecond = [path for path in secondfiles if path not in firstfiles]
     moveboth = [path for path in bothfiles if path not in conflictpaths]
@@ -1100,7 +1112,7 @@ def htime_split_inner(
         # If the two lines are not adjacent commits, replay `second`
         # on top of `first` to obtain `second_treespec`, the tree
         # "as if second followed first", used for the hunk-splitting diff.
-        if git_rev_parse(f"{secondoid}^") != git_rev_parse(firstoid):
+        if not git_is_same(f"{secondoid}^", firstoid):
             git_set_head_and_staging(firstoid, None)
             if git_apply_cached_from_git_show(secondoid):
                 raise SystemExit(
@@ -1145,18 +1157,18 @@ def htime_split_inner(
                 ):
                     assert first_diff.stdout
                     assert second_diff.stdout
-                    p1, p2, p3, p4 = split_diff(first_diff.stdout, second_diff.stdout)
+                    splitres = split_diff(first_diff.stdout, second_diff.stdout)
                 patchhead = (
                     f"diff --git a/{path} b/{path}\n--- a/{path}\n+++ b/{path}\n"
                 )
-                if p1:
-                    patch1 += f"{patchhead}{p1}"
-                if p2:
-                    patch2 += f"{patchhead}{p2}"
-                if p3:
-                    patch3 += f"{patchhead}{p3}"
-                if p4:
-                    patch4 += f"{patchhead}{p4}"
+                if splitres.patch1:
+                    patch1 += f"{patchhead}{splitres.patch1}"
+                if splitres.patch2:
+                    patch2 += f"{patchhead}{splitres.patch2}"
+                if splitres.patch3:
+                    patch3 += f"{patchhead}{splitres.patch3}"
+                if splitres.patch4:
+                    patch4 += f"{patchhead}{splitres.patch4}"
         # Now create up to four commits, in sequence:
         # - Changes from second that do not have a conflict.
         # - Changes from first that have a conflict.
@@ -1170,7 +1182,7 @@ def htime_split_inner(
         toplevel = git_rev_parse_show_toplevel()
         if patch1 or onlysecond or moveboth:
             if patch1:
-                git_apply_cached_unidiff_zero_from_str(patch1)
+                git_apply_cached_unidiff_zero_from_str(patch1, cwd=toplevel)
             if onlysecond:
                 git_set_staging(second_treespec, file_list=onlysecond, cwd=toplevel)
             if moveboth:
@@ -1182,7 +1194,7 @@ def htime_split_inner(
             result1 = (git_rev_parse_head(), secondsubj)
         if patch2 or fullfile:
             if patch2:
-                git_apply_cached_unidiff_zero_from_str(patch2)
+                git_apply_cached_unidiff_zero_from_str(patch2, cwd=toplevel)
             if fullfile:
                 git_apply_cached_from_git_show(
                     firstoid, file_list=fullfile, cwd=toplevel
@@ -1193,7 +1205,7 @@ def htime_split_inner(
             result2 = (git_rev_parse_head(), commitmsg)
         if patch3 or fullfile:
             if patch3:
-                git_apply_cached_unidiff_zero_from_str(patch3)
+                git_apply_cached_unidiff_zero_from_str(patch3, cwd=toplevel)
             if fullfile:
                 git_apply_cached_from_git_show(
                     secondoid, file_list=fullfile, cwd=toplevel
@@ -1204,7 +1216,7 @@ def htime_split_inner(
             result3 = (git_rev_parse_head(), commitmsg)
         if patch4 or onlyfirst or moveboth:
             if patch4:
-                git_apply_cached_unidiff_zero_from_str(patch4)
+                git_apply_cached_unidiff_zero_from_str(patch4, cwd=toplevel)
             if onlyfirst:
                 git_set_staging(firstoid, file_list=onlyfirst, cwd=toplevel)
             if moveboth:
@@ -1232,6 +1244,10 @@ def htime_split(first: str, second: str) -> None:
     splits conflicting hunks via htime_split_inner and prints the resulting
     (commented where empty) pick lines.
     """
+    if not re.match(r"^[0-9a-f]{4,}$", first):
+        first = git_rev_parse(first) or first
+    if not re.match(r"^[0-9a-f]{4,}$", second):
+        second = git_rev_parse(second) or second
     firstfiles = [ns.path for ns in git_show_numstat(first).numstat]
     secondfiles = [ns.path for ns in git_show_numstat(second).numstat]
     bothfiles = [path for path in secondfiles if path in firstfiles]
@@ -1241,6 +1257,8 @@ def htime_split(first: str, second: str) -> None:
         return
     if conflictmessage.error != MERGE_CONFLICT_ERROR:
         raise SystemExit(str(conflictmessage))
+    firstsubj = git_show_commit_subject(first)
+    secondsubj = git_show_commit_subject(second)
     result1, result2, result3, result4 = htime_split_inner(
         first,
         second,
@@ -1248,6 +1266,8 @@ def htime_split(first: str, second: str) -> None:
         secondfiles,
         bothfiles,
         conflictpaths=conflictmessage.paths,
+        firstsubj=firstsubj,
+        secondsubj=secondsubj,
     )
     if result1 is None:
         print("# (nothing from 2nd commit can move up)")
@@ -1265,6 +1285,174 @@ def htime_split(first: str, second: str) -> None:
         print("# (nothing from 1st commit can move down)")
     else:
         print(f"pick {result4[0][:12]} # {result4[1]}")
+
+
+@dataclass(frozen=True)
+class CherryPickResult:
+    # Paths from A that can be `git checkout`'ed on top of B
+    cleanpaths: list[str] | tuple[str, ...]
+    # (path,blob,mode) of paths from A that were merged by git merge-file
+    mergedpaths: Sequence[tuple[str, str, str]]
+    # unidiff-zero patches that should be applied on top of B
+    patch1: str
+    patch2: str
+    patch3: str
+
+
+def cherrypick_prepare(
+    aoid: str, boid: str, afiles: list[str] | tuple[str, ...]
+) -> CherryPickResult:
+    "Cherry-pick commit A on top of commit B"
+    empty_blob = git_write_empty_blob()
+    toplevel = git_rev_parse_show_toplevel()
+    cleanpaths: list[str] = []
+    # (path, merged blob oid, mode) for merge-ok and conflicting paths.
+    mergedpaths: list[tuple[str, str, str]] = []
+    patch1 = ""  # A's hunks that can be applied directly on B
+    patch2 = ""  # Unrelated changes in B..A^ that conflict with A's hunks
+    patch3 = ""  # A's hunks that could not apply, relative to A^
+    for path in afiles:
+        b_blob = git_rev_parse(f"{boid}:{path}")
+        base_blob = git_rev_parse(f"{aoid}^:{path}")
+        if b_blob == base_blob:
+            # B has the same file content as A^, so A's diff applies verbatim.
+            cleanpaths.append(path)
+            continue
+        a_blob = git_rev_parse(f"{aoid}:{path}")
+        if a_blob is None and b_blob is None:
+            # A deletes the file and B already deleted it too.
+            continue
+        merged, nconflicts = git_merge_file(
+            current=f"{boid}:{path}",
+            base=f"{aoid}^:{path}",
+            other=f"{aoid}:{path}",
+        )
+        mode = git_ls_tree_mode(aoid, path, cwd=toplevel) or git_ls_tree_mode(
+            boid, path, cwd=toplevel
+        )
+        assert mode, f"{path} not found in {aoid} nor in {boid}"
+        if not nconflicts:
+            mergedpaths.append((path, merged, mode))
+            continue
+        # Try to reorder the "unrelated" diff B..A^ (diff_a) and A's
+        # actual diff A^..A (diff_b), so that the shifted hunks of A^..A
+        # apply directly on top of B, like htime_split_inner() does for
+        # swapping two commits.
+        if HTIME_DEBUG:
+            print(f"cherrypick split {path}", file=sys.stderr)
+        with (
+            subprocess.Popen(
+                ("git", "diff", b_blob or empty_blob, base_blob or empty_blob),
+                text=True,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+            ) as unrelated_diff,
+            subprocess.Popen(
+                ("git", "diff", base_blob or empty_blob, a_blob or empty_blob),
+                text=True,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+            ) as actual_diff,
+        ):
+            assert unrelated_diff.stdout
+            assert actual_diff.stdout
+            splitres = split_diff(unrelated_diff.stdout, actual_diff.stdout)
+        patchhead = f"diff --git a/{path} b/{path}\n--- a/{path}\n+++ b/{path}\n"
+        if splitres.patch1:
+            patch1 += f"{patchhead}{splitres.patch1}"
+        if splitres.patch2:
+            patch2 += f"{patchhead}{splitres.patch2}"
+        if splitres.patch3:
+            patch3 += f"{patchhead}{splitres.patch3}"
+    return CherryPickResult(cleanpaths, mergedpaths, patch1, patch2, patch3)
+
+
+def cherrypick_apply(
+    aoid: str, boid: str, r: CherryPickResult
+) -> tuple[str | None, str | None, str | None]:
+    head_sha = git_rev_parse_head()
+    toplevel = git_rev_parse_show_toplevel()
+    assert aoid
+    assert boid
+    try:
+        patch1: str | None = None
+        patch2: str | None = None
+        patch3: str | None = None
+        git_set_head_and_staging(boid, None)
+        if r.patch1 or r.cleanpaths or r.mergedpaths:
+            if r.cleanpaths:
+                git_set_staging(aoid, file_list=r.cleanpaths, cwd=toplevel)
+            if r.patch1:
+                git_apply_cached_unidiff_zero_from_str(r.patch1, cwd=toplevel)
+            for path, oid, mode in r.mergedpaths:
+                git_update_index_blob(path, oid, mode, cwd=toplevel)
+            git_commit_with_same_authorship(aoid)
+            patch1 = git_rev_parse_head()
+            if git_is_same(f"{patch1}^{{tree}}", f"{aoid}^{{tree}}"):
+                # The cherry-pick reproduces commit A exactly; reuse it.
+                patch1 = aoid
+        if r.patch2:
+            git_apply_cached_unidiff_zero_from_str(r.patch2, cwd=toplevel)
+            git_commit_with_same_authorship(aoid)
+            git_amend_with_commit_msg("Revert unrelated changes")
+            patch2 = git_rev_parse_head()
+        if r.patch3:
+            git_apply_cached_unidiff_zero_from_str(r.patch3, cwd=toplevel)
+            git_commit_with_same_authorship(aoid)
+            git_amend_with_commit_msg("Conflicts")
+            patch3 = git_rev_parse_head()
+    finally:
+        # Restore the HEAD/index we started from, whatever happened above.
+        git_set_head_and_staging(head_sha, None)
+    return patch1, patch2, patch3
+
+
+@subcommand
+def htime_cherrypick(
+    commit: Annotated[str, Pos("COMMIT")],
+    onto: str | None = None,
+) -> None:
+    """Cherry-pick COMMIT onto --onto (default: HEAD), splitting hunks.
+
+    Reorders the "unrelated" diff between --onto and COMMIT^ against the
+    actual COMMIT^..COMMIT changes, so as many hunks of COMMIT as possible
+    apply cleanly on top of --onto, and creates two new commits: one with
+    the hunks that apply cleanly (on top of --onto), and one with the
+    conflicting leftover hunks of COMMIT relative to COMMIT^ (cherry-picking
+    that one will conflict, to be resolved with regular git tools).
+
+    With --onto, prints the "git cherry-pick" command that applies them,
+    instead of running anything. Without --onto, runs it on the current
+    branch, leaving any conflicts from the second cherry-pick for the user
+    to resolve. If nothing conflicts only the clean commit is used, and if
+    nothing can be applied at all "Nothing to apply" is printed instead.
+    """
+    aoid = git_rev_parse(commit)
+    assert aoid
+    boid = git_rev_parse(onto or "HEAD")
+    assert boid
+    afiles = [ns.path for ns in git_show_numstat(aoid).numstat]
+    r = cherrypick_prepare(aoid, boid, afiles)
+    if git_any_staged_changes():
+        raise SystemExit("refuse to run when there are staged changes")
+    head_sha = git_rev_parse_head()
+    try:
+        patch1, patch2, patch3 = cherrypick_apply(aoid, boid, r)
+    except BaseException:
+        # Restore the HEAD/index we started from.
+        git_set_head_and_staging(head_sha, None)
+        raise
+    if onto is not None:
+        git_set_head_and_staging(head_sha, None)
+    commits = [c for c in (patch1, patch2, patch3) if c]
+    if not commits:
+        print("Nothing to apply")
+        return
+    elif onto is not None:
+        cmdline = ["git", "cherry-pick", *commits]
+        print(shlex.join(cmdline))
+    else:
+        print("cherry-picked as:", *commits)
 
 
 @subcommand
@@ -1340,6 +1528,8 @@ def htime_swap(lineno: int, up_or_down: Literal["down", "up"]) -> None:
         secondfiles,
         bothfiles,
         conflictpaths=conflictmessage.paths,
+        firstsubj=first.suffix,
+        secondsubj=second.suffix,
     )
     replace_first: list[SequencerLine] = []
     replace_second: list[SequencerLine] = []
