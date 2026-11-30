@@ -9,6 +9,7 @@ updated list (or a JSON result) is printed on stdout.
 import json
 import os
 import re
+import shlex
 import subprocess
 import sys
 import textwrap
@@ -1271,10 +1272,10 @@ class CherryPickResult:
     cleanpaths: list[str] | tuple[str, ...]
     # (path,blob,mode) of paths from A that were merged by git merge-file
     mergedpaths: Sequence[tuple[str, str, str]]
-    # unidiff-zero patch that should be applied on top of B
-    shifted: str
-    # unidiff-zero patch that should be applied on top of A^
-    conflicts: str
+    # unidiff-zero patches that should be applied on top of B
+    patch1: str
+    patch2: str
+    patch3: str
 
 
 def cherrypick_prepare(
@@ -1286,8 +1287,9 @@ def cherrypick_prepare(
     cleanpaths: list[str] = []
     # (path, merged blob oid, mode) for merge-ok and conflicting paths.
     mergedpaths: list[tuple[str, str, str]] = []
-    shifted = ""  # A's hunks that can be reordered to apply directly on B
-    conflicts = ""  # A's hunks that could not apply, relative to A^
+    patch1 = ""  # A's hunks that can be applied directly on B
+    patch2 = ""  # Unrelated changes in B..A^ that conflict with A's hunks
+    patch3 = ""  # A's hunks that could not apply, relative to A^
     for path in afiles:
         b_blob = git_rev_parse(f"{boid}:{path}")
         base_blob = git_rev_parse(f"{aoid}^:{path}")
@@ -1336,15 +1338,17 @@ def cherrypick_prepare(
             splitres = split_diff(unrelated_diff.stdout, actual_diff.stdout)
         patchhead = f"diff --git a/{path} b/{path}\n--- a/{path}\n+++ b/{path}\n"
         if splitres.patch1:
-            shifted += f"{patchhead}{splitres.patch1}"
-        if splitres.patch3_orig:
-            conflicts += f"{patchhead}{splitres.patch3_orig}"
-    return CherryPickResult(cleanpaths, mergedpaths, shifted, conflicts)
+            patch1 += f"{patchhead}{splitres.patch1}"
+        if splitres.patch2:
+            patch2 += f"{patchhead}{splitres.patch2}"
+        if splitres.patch3:
+            patch3 += f"{patchhead}{splitres.patch3}"
+    return CherryPickResult(cleanpaths, mergedpaths, patch1, patch2, patch3)
 
 
 def cherrypick_apply(
     aoid: str, boid: str, r: CherryPickResult
-) -> tuple[str | None, str | None]:
+) -> tuple[str | None, str | None, str | None]:
     if git_any_staged_changes():
         raise SystemExit("refuse to run when there are staged changes")
     head_sha = git_rev_parse_head()
@@ -1356,34 +1360,36 @@ def cherrypick_apply(
     assert aoid
     assert boid
     try:
-        conflicts: str | None = None
-        if r.conflicts:
-            git_set_head_and_staging(f"{aoid}^", None)
-            git_apply_cached_unidiff_zero_from_str(r.conflicts, cwd=toplevel)
-            git_commit_with_same_authorship(aoid)
-            conflicts = git_rev_parse_head()
-            if git_is_same(conflicts, aoid):
-                # The cherry-pick reproduces commit A exactly; reuse it.
-                conflicts = aoid
-        # Build the clean cherry-pick commit on top of B.
+        patch1: str | None = None
+        patch2: str | None = None
+        patch3: str | None = None
         git_set_head_and_staging(boid, None)
-        if r.shifted:
-            git_apply_cached_unidiff_zero_from_str(r.shifted, cwd=toplevel)
-        if r.cleanpaths:
-            git_set_staging(aoid, file_list=r.cleanpaths, cwd=toplevel)
-        for path, oid, mode in r.mergedpaths:
-            git_update_index_blob(path, oid, mode, cwd=toplevel)
-        clean: str | None = None
-        if git_any_staged_changes():
+        if r.patch1 or r.cleanpaths or r.mergedpaths:
+            if r.cleanpaths:
+                git_set_staging(aoid, file_list=r.cleanpaths, cwd=toplevel)
+            if r.patch1:
+                git_apply_cached_unidiff_zero_from_str(r.patch1, cwd=toplevel)
+            for path, oid, mode in r.mergedpaths:
+                git_update_index_blob(path, oid, mode, cwd=toplevel)
             git_commit_with_same_authorship(aoid)
-            clean = git_rev_parse_head()
-            if git_is_same(clean, aoid):
+            patch1 = git_rev_parse_head()
+            if git_is_same(patch1, aoid):
                 # The cherry-pick reproduces commit A exactly; reuse it.
-                clean = aoid
+                patch1 = aoid
+        if r.patch2:
+            git_apply_cached_unidiff_zero_from_str(r.patch2, cwd=toplevel)
+            git_commit_with_same_authorship(aoid)
+            git_amend_with_commit_msg("Revert unrelated changes")
+            patch2 = git_rev_parse_head()
+        if r.patch3:
+            git_apply_cached_unidiff_zero_from_str(r.patch3, cwd=toplevel)
+            git_commit_with_same_authorship(aoid)
+            git_amend_with_commit_msg("Conflicts")
+            patch3 = git_rev_parse_head()
     finally:
         # Restore the HEAD/index we started from, whatever happened above.
         git_set_head_and_staging(head_sha, None)
-    return clean, conflicts
+    return patch1, patch2, patch3
 
 
 @subcommand
@@ -1404,7 +1410,7 @@ def htime_cherrypick(
     instead of running anything. Without --onto, runs it on the current
     branch, leaving any conflicts from the second cherry-pick for the user
     to resolve. If nothing conflicts only the clean commit is used, and if
-    nothing can be applied at all a message is printed instead.
+    nothing can be applied at all "Nothing to apply" is printed instead.
     """
     aoid = git_rev_parse(commit)
     assert aoid
@@ -1412,27 +1418,20 @@ def htime_cherrypick(
     assert boid
     afiles = [ns.path for ns in git_show_numstat(aoid).numstat]
     r = cherrypick_prepare(aoid, boid, afiles)
-    clean, conflict = cherrypick_apply(aoid, boid, r)
+    patch1, patch2, patch3 = cherrypick_apply(aoid, boid, r)
+    commits = [c for c in (patch1, patch2, patch3) if c]
+    if not commits:
+        print("Nothing to apply")
+        return
+    cmdline = ["git", "cherry-pick", *commits]
     if onto is not None:
-        if clean is not None and conflict is not None:
-            print(f"git cherry-pick {clean} {conflict}")
-        elif clean is not None:
-            print(f"git cherry-pick {clean}")
-        elif conflict is not None:
-            print("No hunks could be applied cleanly")
-        else:
-            print("Nothing to apply")
+        print(shlex.join(cmdline))
         return
     st = git_cherry_pick_in_progress()
     if st:
-        print(f"git cherry-pick {clean or ''} {conflict or ''}".strip())
+        print(shlex.join(cmdline))
         raise SystemExit("refuse to operate while cherry-pick is in progress")
-    if clean is not None:
-        subprocess.check_call(("git", "cherry-pick", clean))
-    if conflict is not None:
-        rc = subprocess.call(("git", "cherry-pick", conflict))
-        if rc:
-            subprocess.check_call(("git", "cherry-pick", "--quit"))
+    subprocess.check_call(cmdline)
 
 
 @subcommand
