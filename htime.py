@@ -992,6 +992,34 @@ def split_diff(diff_a: Iterable[str], diff_b: Iterable[str]) -> SplitDiffResult:
             out1.append(edit_b.offset(-sum2 - sum4, -sum3))
             sum1 += edit_b.net_added()
             edit_b = next(it_b)
+        # Check if both edit_a and edit_b are non-equal, but edit_a's "new
+        # range" (j1..j2) ends before edit_b's "old range" (i1..i2) starts.
+        # Both ranges are in the same shared numbering, so these hunks do
+        # not overlap and edit_a can move down below edit_b (out4).
+        # (Non-equal edits always have i2 and j2 set; eof is equal.)
+        elif not edit_a.equal and not edit_b.equal and edit_a.j2 <= edit_b.i1:
+            if HTIME_DEBUG:
+                print(
+                    f"out4 {edit_b.i1} <= {edit_a.j2} {repr(edit_a.patchlines()[:60])} {sum1} {sum2} {sum3} {sum4}",
+                    file=sys.stderr,
+                )
+            out4.append(edit_a.offset(sum1 + sum2 + sum3, -sum2))
+            sum4 += edit_a.net_added()
+            edit_a = next(it_a)
+        # Same as above, but edit_b's "old range" ends first: edit_b can
+        # move up above edit_a (out1).
+        # Note that we only move the one hunk that is entirely above the
+        # other: the lower hunk stays for the next iteration, because it
+        # may still overlap a following hunk of the other diff.
+        elif not edit_a.equal and not edit_b.equal and edit_b.i2 <= edit_a.j1:
+            if HTIME_DEBUG:
+                print(
+                    f"out1 {edit_a.j1} <= {edit_b.i2} {repr(edit_b.patchlines()[:60])} {sum1} {sum2} {sum3} {sum4}",
+                    file=sys.stderr,
+                )
+            out1.append(edit_b.offset(-sum2 - sum4, -sum3))
+            sum1 += edit_b.net_added()
+            edit_b = next(it_b)
         # Check if edit_a's "new range" (j1..j2) ends before edit_b's "old range" (i1..i2)
         elif edit_b.i2 is None or (edit_a.j2 is not None and edit_a.j2 < edit_b.i2):
             if not edit_a.equal:
