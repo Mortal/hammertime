@@ -1456,6 +1456,48 @@ def htime_cherrypick(
 
 
 @subcommand
+def htime_rebase(
+    onto: str | None = None,
+    keep_base: bool = False,
+    upstream: Annotated[str | None, Pos("UPSTREAM")] = None,
+) -> None:
+    """Rebase, using "htime cherrypick" to handle all conflicts."""
+    cmdline = ["git", "-c", "advice.mergeConflict=false", "rebase"]
+    if keep_base:
+        cmdline.append("--keep-base")
+    if onto is not None:
+        cmdline += ["--onto", onto]
+    if upstream is not None:
+        cmdline += ["--end-of-options", upstream]
+    rc = subprocess.call(cmdline, stdout=subprocess.DEVNULL)
+    while rc == 1:
+        aoid = git_rev_parse("REBASE_HEAD")
+        boid = git_rev_parse("HEAD")
+        assert aoid
+        assert boid
+        afiles = [ns.path for ns in git_show_numstat(aoid).numstat]
+        r = cherrypick_prepare(aoid, boid, afiles)
+        subprocess.check_call(("git", "reset", "--quiet", "--hard"))
+        patch1, patch2, patch3 = cherrypick_apply(aoid, boid, r)
+        commits = [c[:12] for c in (patch1, patch2, patch3) if c]
+        subprocess.check_call(
+            ("git", "reset", "--quiet", "--hard", patch3 or patch2 or patch1)
+        )
+        if len(commits) == 1:
+            print(f"htime: Rebased on {boid[:12]} as {commits[0]} (near-conflict)")
+        else:
+            print(
+                f"htime: Rebased on {boid[:12]} as {' '.join(commits)} (conflicts from other commits reverted)"
+            )
+        rc = subprocess.call(
+            ("git", "-c", "advice.mergeConflict=false", "rebase", "--skip"),
+            stdout=subprocess.DEVNULL,
+        )
+    if rc:
+        raise SystemExit(rc)
+
+
+@subcommand
 def htime_swap(lineno: int, up_or_down: Literal["down", "up"]) -> None:
     """Swap the given (1-indexed) line with the neighboring commit line.
 
