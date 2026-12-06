@@ -1308,11 +1308,12 @@ class CherryPickResult:
 
 
 def cherrypick_prepare(
-    aoid: str, boid: str, afiles: list[str] | tuple[str, ...]
+    aoid: str, boid: str, afiles: list[str] | tuple[str, ...], *, cwd: str | None = None
 ) -> CherryPickResult:
     "Cherry-pick commit A on top of commit B"
-    empty_blob = git_write_empty_blob()
-    toplevel = git_rev_parse_show_toplevel()
+    empty_blob = git_write_empty_blob(cwd=cwd)
+    if cwd is None:
+        cwd = git_rev_parse_show_toplevel(cwd=cwd)
     cleanpaths: list[str] = []
     # (path, merged blob oid, mode) for merge-ok and conflicting paths.
     mergedpaths: list[tuple[str, str, str]] = []
@@ -1320,13 +1321,13 @@ def cherrypick_prepare(
     patch2 = ""  # Unrelated changes in B..A^ that conflict with A's hunks
     patch3 = ""  # A's hunks that could not apply, relative to A^
     for path in afiles:
-        b_blob = git_rev_parse(f"{boid}:{path}")
-        base_blob = git_rev_parse(f"{aoid}^:{path}")
+        b_blob = git_rev_parse(f"{boid}:{path}", cwd=cwd)
+        base_blob = git_rev_parse(f"{aoid}^:{path}", cwd=cwd)
         if b_blob == base_blob:
             # B has the same file content as A^, so A's diff applies verbatim.
             cleanpaths.append(path)
             continue
-        a_blob = git_rev_parse(f"{aoid}:{path}")
+        a_blob = git_rev_parse(f"{aoid}:{path}", cwd=cwd)
         if a_blob is None and b_blob is None:
             # A deletes the file and B already deleted it too.
             continue
@@ -1334,9 +1335,10 @@ def cherrypick_prepare(
             current=f"{boid}:{path}",
             base=f"{aoid}^:{path}",
             other=f"{aoid}:{path}",
+            cwd=cwd,
         )
-        mode = git_ls_tree_mode(aoid, path, cwd=toplevel) or git_ls_tree_mode(
-            boid, path, cwd=toplevel
+        mode = git_ls_tree_mode(aoid, path, cwd=cwd) or git_ls_tree_mode(
+            boid, path, cwd=cwd
         )
         assert mode, f"{path} not found in {aoid} nor in {boid}"
         if not nconflicts:
@@ -1354,12 +1356,14 @@ def cherrypick_prepare(
                 text=True,
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.PIPE,
+                cwd=cwd,
             ) as unrelated_diff,
             subprocess.Popen(
                 ("git", "diff", base_blob or empty_blob, a_blob or empty_blob),
                 text=True,
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.PIPE,
+                cwd=cwd,
             ) as actual_diff,
         ):
             assert unrelated_diff.stdout
@@ -1376,42 +1380,43 @@ def cherrypick_prepare(
 
 
 def cherrypick_apply(
-    aoid: str, boid: str, r: CherryPickResult
+    aoid: str, boid: str, r: CherryPickResult, *, cwd: str | None = None
 ) -> tuple[str | None, str | None, str | None]:
-    head_sha = git_rev_parse_head()
-    toplevel = git_rev_parse_show_toplevel()
+    if cwd is None:
+        cwd = git_rev_parse_show_toplevel()
+    head_sha = git_rev_parse_head(cwd=cwd)
     assert aoid
     assert boid
     try:
         patch1: str | None = None
         patch2: str | None = None
         patch3: str | None = None
-        git_set_head_and_staging(boid, None)
+        git_set_head_and_staging(boid, None, cwd=cwd)
         if r.patch1 or r.cleanpaths or r.mergedpaths:
             if r.cleanpaths:
-                git_set_staging(aoid, file_list=r.cleanpaths, cwd=toplevel)
+                git_set_staging(aoid, file_list=r.cleanpaths, cwd=cwd)
             if r.patch1:
-                git_apply_cached_unidiff_zero_from_str(r.patch1, cwd=toplevel)
+                git_apply_cached_unidiff_zero_from_str(r.patch1, cwd=cwd)
             for path, oid, mode in r.mergedpaths:
-                git_update_index_blob(path, oid, mode, cwd=toplevel)
-            git_commit_with_same_authorship(aoid)
-            patch1 = git_rev_parse_head()
-            if git_is_same(f"{patch1}^{{tree}}", f"{aoid}^{{tree}}"):
+                git_update_index_blob(path, oid, mode, cwd=cwd)
+            git_commit_with_same_authorship(aoid, cwd=cwd)
+            patch1 = git_rev_parse_head(cwd=cwd)
+            if git_is_same(f"{patch1}^{{tree}}", f"{aoid}^{{tree}}", cwd=cwd):
                 # The cherry-pick reproduces commit A exactly; reuse it.
                 patch1 = aoid
         if r.patch2:
-            git_apply_cached_unidiff_zero_from_str(r.patch2, cwd=toplevel)
-            git_commit_with_same_authorship(aoid)
-            git_amend_with_commit_msg("Revert unrelated changes")
-            patch2 = git_rev_parse_head()
+            git_apply_cached_unidiff_zero_from_str(r.patch2, cwd=cwd)
+            git_commit_with_same_authorship(aoid, cwd=cwd)
+            git_amend_with_commit_msg("Revert unrelated changes", cwd=cwd)
+            patch2 = git_rev_parse_head(cwd=cwd)
         if r.patch3:
-            git_apply_cached_unidiff_zero_from_str(r.patch3, cwd=toplevel)
-            git_commit_with_same_authorship(aoid)
-            git_amend_with_commit_msg("Conflicts")
-            patch3 = git_rev_parse_head()
+            git_apply_cached_unidiff_zero_from_str(r.patch3, cwd=cwd)
+            git_commit_with_same_authorship(aoid, cwd=cwd)
+            git_amend_with_commit_msg("Conflicts", cwd=cwd)
+            patch3 = git_rev_parse_head(cwd=cwd)
     finally:
         # Restore the HEAD/index we started from, whatever happened above.
-        git_set_head_and_staging(head_sha, None)
+        git_set_head_and_staging(head_sha, None, cwd=cwd)
     return patch1, patch2, patch3
 
 
