@@ -1228,9 +1228,7 @@ def htime_split_inner(
             result4 = (git_rev_parse_head(), firstsubj)
         # The resulting file after the new four commits
         # should be equal to the file after the original two commits.
-        assert git_is_same("@", second_treespec), (
-            f"git diff {git_rev_parse_head()} {second_treespec}"
-        )
+        assert git_is_same("@", second_treespec)
     finally:
         git_set_head_and_staging(head_sha, None)
     return result1, result2, result3, result4
