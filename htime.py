@@ -989,7 +989,12 @@ def split_diff(diff_a: Iterable[str], diff_b: Iterable[str]) -> SplitDiffResult:
         # Both ranges are in the same shared numbering, so these hunks do
         # not overlap and edit_a can move down below edit_b (out4).
         # (Non-equal edits always have i2 and j2 set; eof is equal.)
-        elif not edit_a.equal and not edit_b.equal and edit_a.j2 <= edit_b.i1:
+        elif (
+            not edit_a.equal
+            and not edit_b.equal
+            and edit_a.j2 is not None
+            and edit_a.j2 <= edit_b.i1
+        ):
             if HTIME_DEBUG:
                 print(
                     f"out4 {edit_b.i1} <= {edit_a.j2} {repr(edit_a.patchlines()[:60])} {sum1} {sum2} {sum3} {sum4}",
@@ -1003,7 +1008,12 @@ def split_diff(diff_a: Iterable[str], diff_b: Iterable[str]) -> SplitDiffResult:
         # Note that we only move the one hunk that is entirely above the
         # other: the lower hunk stays for the next iteration, because it
         # may still overlap a following hunk of the other diff.
-        elif not edit_a.equal and not edit_b.equal and edit_b.i2 <= edit_a.j1:
+        elif (
+            not edit_a.equal
+            and not edit_b.equal
+            and edit_b.i2 is not None
+            and edit_b.i2 <= edit_a.j1
+        ):
             if HTIME_DEBUG:
                 print(
                     f"out1 {edit_a.j1} <= {edit_b.i2} {repr(edit_b.patchlines()[:60])} {sum1} {sum2} {sum3} {sum4}",
@@ -1478,9 +1488,9 @@ def htime_rebase(
         subprocess.check_call(("git", "reset", "--quiet", "--hard"))
         patch1, patch2, patch3 = cherrypick_apply(aoid, boid, r)
         commits = [c[:12] for c in (patch1, patch2, patch3) if c]
-        subprocess.check_call(
-            ("git", "reset", "--quiet", "--hard", patch3 or patch2 or patch1)
-        )
+        thepatch = patch3 or patch2 or patch1
+        assert thepatch
+        subprocess.check_call(("git", "reset", "--quiet", "--hard", thepatch))
         if len(commits) == 1:
             print(f"htime: Rebased on {boid[:12]} as {commits[0]} (near-conflict)")
         else:
