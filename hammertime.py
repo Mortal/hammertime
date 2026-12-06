@@ -40,7 +40,9 @@ class CommitNumstat:
     numstat: list[Numstat]
 
 
-def _parse_numstat(cmdline: tuple[str, ...]) -> list[CommitNumstat]:
+def _parse_numstat(
+    cmdline: tuple[str, ...], *, cwd: str | None = None
+) -> list[CommitNumstat]:
     # Output format: one 40-hex-digit line per commit, followed by
     # tab-separated "<added>\t<removed>\t<path>" lines ("-" for binary files).
     if DEBUG_GIT_COMMANDS:
@@ -48,7 +50,7 @@ def _parse_numstat(cmdline: tuple[str, ...]) -> list[CommitNumstat]:
     numstat: list[Numstat] | None = None
     result: list[CommitNumstat] = []
     with subprocess.Popen(
-        cmdline, universal_newlines=True, stdout=subprocess.PIPE, env=git_env
+        cmdline, universal_newlines=True, stdout=subprocess.PIPE, env=git_env, cwd=cwd
     ) as p:
         assert p.stdout
         for line in p.stdout:
@@ -67,11 +69,11 @@ def _parse_numstat(cmdline: tuple[str, ...]) -> list[CommitNumstat]:
 
 
 @public
-def git_rev_parse_git_dir() -> str:
+def git_rev_parse_git_dir(*, cwd: str | None = None) -> str:
     cmdline = ["git", "rev-parse", "--git-dir"]
     if DEBUG_GIT_COMMANDS:
         print("$", *cmdline, flush=True)
-    return subprocess.check_output(cmdline, text=True).rstrip("\n")
+    return subprocess.check_output(cmdline, text=True, cwd=cwd).rstrip("\n")
 
 
 @public
@@ -110,7 +112,7 @@ def git_sequencer_status() -> str:
 
 
 @public
-def git_show_numstat(oid: str) -> CommitNumstat:
+def git_show_numstat(oid: str, *, cwd: str | None = None) -> CommitNumstat:
     return _parse_numstat(
         (
             "git",
@@ -121,7 +123,8 @@ def git_show_numstat(oid: str) -> CommitNumstat:
             "--end-of-options",
             oid,
             "--",
-        )
+        ),
+        cwd=cwd,
     )[0]
 
 
@@ -143,8 +146,8 @@ def git_log_numstat(refspec: str) -> list[CommitNumstat]:
 
 
 @public
-def git_rev_parse_head() -> str:
-    res = git_rev_parse("HEAD")
+def git_rev_parse_head(*, cwd: str | None = None) -> str:
+    res = git_rev_parse("HEAD", cwd=cwd)
     assert res is not None
     return res
 
@@ -156,11 +159,13 @@ def git_rebase_merge_onto(*, cwd: str | None = None) -> str:
 
 
 @public
-def git_rev_parse(refspec: str) -> str | None:
+def git_rev_parse(refspec: str, *, cwd: str | None = None) -> str | None:
     cmdline = ["git", "rev-parse", "--quiet", "--verify", "--end-of-options", refspec]
     if DEBUG_GIT_COMMANDS:
         print(*cmdline, flush=True)
-    proc = subprocess.run(cmdline, text=True, stdout=subprocess.PIPE, env=git_env)
+    proc = subprocess.run(
+        cmdline, text=True, stdout=subprocess.PIPE, env=git_env, cwd=cwd
+    )
     if proc.returncode == 1:
         # Object does not exist
         return None
@@ -171,20 +176,19 @@ def git_rev_parse(refspec: str) -> str | None:
 
 
 @public
-def git_write_empty_blob() -> str:
+def git_write_empty_blob(*, cwd: str | None = None) -> str:
     cmdline = ["git", "hash-object", "-w", "--stdin"]
     if DEBUG_GIT_COMMANDS:
         print(*cmdline, flush=True)
     return subprocess.check_output(
-        cmdline,
-        universal_newlines=True,
-        stdin=subprocess.DEVNULL,
-        env=git_env,
+        cmdline, universal_newlines=True, stdin=subprocess.DEVNULL, env=git_env, cwd=cwd
     ).strip()
 
 
 @public
-def git_merge_file(*, current: str, base: str, other: str) -> tuple[str, int]:
+def git_merge_file(
+    *, current: str, base: str, other: str, cwd: str | None = None
+) -> tuple[str, int]:
     cmdline = ["git", "merge-file", "--object-id", current, base, other]
     if DEBUG_GIT_COMMANDS:
         print(*cmdline, flush=True)
@@ -194,6 +198,7 @@ def git_merge_file(*, current: str, base: str, other: str) -> tuple[str, int]:
         stdout=subprocess.PIPE,
         stderr=subprocess.DEVNULL,
         env=git_env,
+        cwd=cwd,
     )
     # git merge-file exits 0 on success, 1..127 = number of conflicting
     # hunks, and >127 indicates an error (e.g. a nonexistent object).
@@ -215,6 +220,7 @@ def git_merge_file(*, current: str, base: str, other: str) -> tuple[str, int]:
             stdout=subprocess.PIPE,
             stderr=None,
             env=git_env,
+            cwd=cwd,
         )
     if not 0 <= p.returncode <= 127:
         p.check_returncode()
@@ -258,11 +264,13 @@ def git_update_index_blob(
 
 
 @public
-def git_rev_parse_show_toplevel() -> str:
+def git_rev_parse_show_toplevel(*, cwd: str | None = None) -> str:
     cmdline = ["git", "rev-parse", "--show-toplevel"]
     if DEBUG_GIT_COMMANDS:
         print("$", *cmdline, flush=True)
-    return subprocess.check_output(cmdline, text=True, env=git_env).rstrip("\n")
+    return subprocess.check_output(cmdline, text=True, env=git_env, cwd=cwd).rstrip(
+        "\n"
+    )
 
 
 @public
@@ -308,14 +316,14 @@ def git_any_staged_changes() -> bool:
 
 
 @public
-def git_is_same(refspec1: str, refspec2: str) -> bool:
+def git_is_same(refspec1: str, refspec2: str, *, cwd: str | None = None) -> bool:
     if re.match(r"^[0-9a-f]{4,}$", refspec1) and re.match(r"^[0-9a-f]{4,}$", refspec2):
         n = min(len(refspec1), len(refspec2))
         return refspec1[:n] == refspec2[:n]
     cmdline = ["git", "diff", "--quiet", "--end-of-options", refspec1, refspec2]
     if DEBUG_GIT_COMMANDS:
         print(*cmdline, flush=True)
-    proc = subprocess.run(cmdline, check=False, env=git_env)
+    proc = subprocess.run(cmdline, check=False, env=git_env, cwd=cwd)
     if proc.returncode == 1:
         return False
     proc.check_returncode()
@@ -323,23 +331,25 @@ def git_is_same(refspec1: str, refspec2: str) -> bool:
 
 
 @public
-def git_set_head_and_staging(head: str, staging: str | None) -> None:
+def git_set_head_and_staging(
+    head: str, staging: str | None, *, cwd: str | None = None
+) -> None:
     if staging is None or head == staging:
         cmdline = ["git", "reset", "-q", head, "--"]
         if DEBUG_GIT_COMMANDS:
             print(*cmdline, flush=True)
-        subprocess.check_call(cmdline, env=git_env)
+        subprocess.check_call(cmdline, env=git_env, cwd=cwd)
     else:
-        git_set_head(head)
-        git_set_staging(staging)
+        git_set_head(head, cwd=cwd)
+        git_set_staging(staging, cwd=cwd)
 
 
 @public
-def git_set_head(head: str) -> None:
+def git_set_head(head: str, *, cwd: str | None = None) -> None:
     cmdline = ["git", "reset", "-q", "--soft", head, "--"]
     if DEBUG_GIT_COMMANDS:
         print(*cmdline, flush=True)
-    subprocess.check_call(cmdline, env=git_env)
+    subprocess.check_call(cmdline, env=git_env, cwd=cwd)
 
 
 @public
@@ -404,7 +414,10 @@ def git_apply_cached_recount(patch: str, cwd: str | None = None) -> None:
 
 @public
 def git_commit_with_same_authorship(
-    commit_hash: str, file_list: list[str] | tuple[str, ...] | None = None
+    commit_hash: str,
+    file_list: list[str] | tuple[str, ...] | None = None,
+    *,
+    cwd: str | None = None,
 ) -> None:
     cmdline = [
         "git",
@@ -420,7 +433,7 @@ def git_commit_with_same_authorship(
         cmdline += file_list
     if DEBUG_GIT_COMMANDS:
         print(*cmdline, flush=True)
-    subprocess.check_call(cmdline, env=git_env)
+    subprocess.check_call(cmdline, env=git_env, cwd=cwd)
 
 
 @public
@@ -442,7 +455,7 @@ def git_amend(file_list: list[str] | tuple[str, ...] | None) -> None:
 
 @public
 def git_amend_with_commit_msg(
-    commit_msg: str, file_list: list[str] | None = None
+    commit_msg: str, file_list: list[str] | None = None, *, cwd: str | None = None
 ) -> None:
     cmdline = [
         "git",
@@ -459,7 +472,9 @@ def git_amend_with_commit_msg(
         cmdline += file_list
     if DEBUG_GIT_COMMANDS:
         print(*cmdline, flush=True)
-    subprocess.run(cmdline, text=True, input=commit_msg, check=True, env=git_env)
+    subprocess.run(
+        cmdline, text=True, input=commit_msg, check=True, env=git_env, cwd=cwd
+    )
 
 
 @public
