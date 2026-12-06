@@ -10,6 +10,7 @@ import re
 import string
 import subprocess
 from dataclasses import dataclass
+from pathlib import Path
 
 # Set this env.var to debug what the script is doing in API or git terms:
 DEBUG_GIT_COMMANDS = bool(os.environ.get("DEBUG_GIT_COMMANDS"))
@@ -73,6 +74,14 @@ def git_rev_parse_git_dir(*, cwd: str | None = None) -> str:
     if DEBUG_GIT_COMMANDS:
         print("$", *cmdline, flush=True)
     return subprocess.check_output(cmdline, text=True, cwd=cwd).rstrip("\n")
+
+
+@public
+def git_rev_parse_git_common_dir() -> str:
+    cmdline = ["git", "rev-parse", "--git-common-dir"]
+    if DEBUG_GIT_COMMANDS:
+        print("$", *cmdline, flush=True)
+    return subprocess.check_output(cmdline, text=True).rstrip("\n")
 
 
 @public
@@ -141,6 +150,12 @@ def git_rev_parse_head(*, cwd: str | None = None) -> str:
     res = git_rev_parse("HEAD", cwd=cwd)
     assert res is not None
     return res
+
+
+@public
+def git_rebase_merge_onto(*, cwd: str | None = None) -> str:
+    git_dir = os.path.join(cwd or "", git_rev_parse_git_dir(cwd=cwd))
+    return Path(f"{git_dir}/rebase-merge/onto").read_text().strip()
 
 
 @public

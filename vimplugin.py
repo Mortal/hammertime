@@ -37,6 +37,38 @@ else:
     import vim
 
 
+def htime_go() -> None:
+    initial_lineno = vim.eval('line(".")')
+    cmdline = [
+        "python3",
+        os.path.join(this_dir, "htime.py"),
+        "go",
+        "--lineno",
+        str(initial_lineno),
+    ]
+    proc = subprocess.run(
+        cmdline,
+        check=False,
+        input="".join(f"{line}\n" for line in vim.current.buffer),
+        text=True,
+        capture_output=True,
+    )
+    if proc.returncode:
+        print(proc.stderr)
+        return
+    if not proc.stdout.strip():
+        print("(no output??)")
+        return
+    old_linecount = len(vim.current.buffer)
+    vim.current.buffer[:] = proc.stdout.splitlines()
+    new_linecount = len(vim.current.buffer)
+    # The script might have added/removed lines above the cursor - adjust.
+    if old_linecount < new_linecount:
+        vim.command(f"norm {new_linecount-old_linecount}j")
+    elif old_linecount > new_linecount:
+        vim.command(f"norm {old_linecount-new_linecount}k")
+
+
 def htime_cmd(cmd: Literal["move", "swap"], up_or_down: Literal["down", "up"]) -> None:
     initial_lineno = vim.eval('line(".")')
     cmdline = [
