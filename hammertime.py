@@ -74,6 +74,14 @@ def git_rev_parse_git_dir() -> str:
 
 
 @public
+def git_rev_parse_git_common_dir() -> str:
+    cmdline = ["git", "rev-parse", "--git-common-dir"]
+    if DEBUG_GIT_COMMANDS:
+        print("$", *cmdline, flush=True)
+    return subprocess.check_output(cmdline, text=True).rstrip("\n")
+
+
+@public
 def git_cherry_pick_in_progress() -> bool:
     g = git_rev_parse_git_dir()
     return os.path.isfile(f"{g}/CHERRY_PICK_HEAD")
