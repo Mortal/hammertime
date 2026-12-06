@@ -10,9 +10,11 @@ import json
 import os
 import re
 import shlex
+import shutil
 import subprocess
 import sys
 import textwrap
+import time
 from collections.abc import Iterable, Iterator, Sequence
 from dataclasses import dataclass
 from typing import Annotated, Literal, NotRequired, TypedDict
@@ -29,7 +31,9 @@ from hammertime import (
     git_is_same,
     git_ls_tree_mode,
     git_merge_file,
+    git_rebase_merge_onto,
     git_rev_parse,
+    git_rev_parse_git_common_dir,
     git_rev_parse_head,
     git_rev_parse_show_toplevel,
     git_set_head,
@@ -81,6 +85,85 @@ def htime_write(rebaseline: str) -> None:
     patchlines = sys.stdin.read()
     res = htime_write_inner(patchlines, len(todo.oid))
     print(json.dumps(res))
+
+
+@subcommand
+def htime_go(lineno: int) -> None:
+    lines = sys.stdin.read().splitlines(True)
+    todo = [parse_sequencer_line(line) for line in lines[:lineno]]
+    unsafe = [t for t in todo if t is not None and t.oid == ""]
+    if unsafe:
+        raise SystemExit(f"refuse to test: {unsafe[0]}")
+    safe = [t for t in todo if t is not None]
+    if not safe:
+        raise SystemExit("nothing to do")
+    todotext = "".join(lines[:lineno])
+    toplevel = git_rev_parse_show_toplevel()
+    onto = git_rebase_merge_onto()
+    git_common_dir = git_rev_parse_git_common_dir()
+    new_git_dir = f"{git_common_dir}/htime-{int(time.time())}"
+    subprocess.check_call(
+        ("git", "clone", "--no-checkout", "--shared", "--quiet", toplevel, new_git_dir)
+    )
+    subprocess.check_call(("git", "checkout", onto), cwd=new_git_dir)
+    rr = subprocess.run(
+        (
+            "git",
+            "-c",
+            "advice.mergeConflict=false",
+            "-c",
+            'core.editor=bash -c "cat > $1"',
+            "rebase",
+            "-i",
+            "@",
+        ),
+        check=False,
+        input=todotext,
+        text=True,
+        cwd=new_git_dir,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    rc = rr.returncode
+    while rc == 1:
+        aoid = git_rev_parse("REBASE_HEAD", cwd=new_git_dir)
+        boid = git_rev_parse("HEAD", cwd=new_git_dir)
+        assert aoid
+        assert boid
+        afiles = [ns.path for ns in git_show_numstat(aoid, cwd=new_git_dir).numstat]
+        r = cherrypick_prepare(aoid, boid, afiles, cwd=new_git_dir)
+        subprocess.check_call(("git", "reset", "--quiet", "--hard"), cwd=new_git_dir)
+        patch1, patch2, patch3 = cherrypick_apply(aoid, boid, r, cwd=new_git_dir)
+        thepatch = patch3 or patch2 or patch1
+        assert thepatch
+        subprocess.check_call(
+            ("git", "reset", "--quiet", "--hard", thepatch), cwd=new_git_dir
+        )
+        rc = subprocess.call(
+            ("git", "-c", "advice.mergeConflict=false", "rebase", "--skip"),
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            cwd=new_git_dir,
+        )
+    if rc:
+        shutil.rmtree(new_git_dir)
+        raise SystemExit(rc)
+    log = subprocess.check_output(
+        ("git", "log", "--reverse", "--format=%H %s", f"{onto}..@"),
+        cwd=new_git_dir,
+        text=True,
+    )
+    if not log:
+        shutil.rmtree(new_git_dir)
+        raise SystemExit("no commits after rebase?")
+    for line in log.splitlines():
+        oid, subject = line.split(" ", 1)
+        print(parse_sequencer_line(f"pick {oid} # {subject}", safe[0]))
+    subprocess.check_call(
+        ("git", "fetch", "--no-write-fetch-head", "--quiet", new_git_dir, oid)
+    )
+    print("".join(lines[lineno:]).rstrip())
+    shutil.rmtree(new_git_dir)
 
 
 class TodoEdits(TypedDict):
