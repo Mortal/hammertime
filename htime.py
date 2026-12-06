@@ -973,7 +973,12 @@ def split_diff(
         # Both ranges are in the same shared numbering, so these hunks do
         # not overlap and edit_a can move down below edit_b (out4).
         # (Non-equal edits always have i2 and j2 set; eof is equal.)
-        elif not edit_a.equal and not edit_b.equal and edit_a.j2 <= edit_b.i1:
+        elif (
+            not edit_a.equal
+            and not edit_b.equal
+            and edit_a.j2 is not None
+            and edit_a.j2 <= edit_b.i1
+        ):
             if HTIME_DEBUG:
                 print(
                     f"out4 {edit_b.i1} <= {edit_a.j2} {repr(edit_a.patchlines()[:60])} {sum1} {sum2} {sum3} {sum4}",
@@ -987,7 +992,12 @@ def split_diff(
         # Note that we only move the one hunk that is entirely above the
         # other: the lower hunk stays for the next iteration, because it
         # may still overlap a following hunk of the other diff.
-        elif not edit_a.equal and not edit_b.equal and edit_b.i2 <= edit_a.j1:
+        elif (
+            not edit_a.equal
+            and not edit_b.equal
+            and edit_b.i2 is not None
+            and edit_b.i2 <= edit_a.j1
+        ):
             if HTIME_DEBUG:
                 print(
                     f"out1 {edit_a.j1} <= {edit_b.i2} {repr(edit_b.patchlines()[:60])} {sum1} {sum2} {sum3} {sum4}",
