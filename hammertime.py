@@ -29,8 +29,6 @@ def public[T](f: T) -> T:
 
 @dataclass(frozen=True)
 class Numstat:
-    added: int | None
-    removed: int | None
     path: str
 
 
@@ -57,10 +55,7 @@ def _parse_numstat(cmdline: tuple[str, ...]) -> list[CommitNumstat]:
             if "\t" in line:
                 added, removed, path = line.strip().split("\t", 2)
                 assert numstat is not None
-                if added == "-" and removed == "-":
-                    numstat.append(Numstat(None, None, path))
-                else:
-                    numstat.append(Numstat(int(added), int(removed), path))
+                numstat.append(Numstat(path))
             else:
                 assert len(line.strip()) >= 40
                 assert set(line.strip()) <= set(string.hexdigits)
@@ -258,16 +253,27 @@ def git_set_head(head: str) -> None:
 
 
 @public
-def git_set_staging(staging: str, cwd: str | None = None) -> None:
-    cmdline = ["git", "reset", "-q", staging, "--", "."]
+def git_set_staging(
+    staging: str,
+    cwd: str | None = None,
+    *,
+    file_list: list[str] | tuple[str, ...] | None = None,
+) -> None:
+    "Note, must be called from the toplevel of the repository."
+    cmdline = ["git", "reset", "-q", staging, "--", *(file_list or ["."])]
     if DEBUG_GIT_COMMANDS:
         print(*cmdline, flush=True)
     subprocess.check_call(cmdline, cwd=cwd, env=git_env)
 
 
 @public
-def git_apply_cached_from_git_show(refspec: str, cwd: str | None = None) -> int:
-    cmdline1 = ["git", "show", "--end-of-options", refspec]
+def git_apply_cached_from_git_show(
+    refspec: str,
+    cwd: str | None = None,
+    *,
+    file_list: list[str] | tuple[str, ...] | None = None,
+) -> int:
+    cmdline1 = ["git", "show", "--end-of-options", refspec, "--", *(file_list or [])]
     if DEBUG_GIT_COMMANDS:
         print(*cmdline1, flush=True)
     with subprocess.Popen(cmdline1, stdout=subprocess.PIPE, cwd=cwd, env=git_env) as p:
@@ -279,6 +285,23 @@ def git_apply_cached_from_git_show(refspec: str, cwd: str | None = None) -> int:
         )
         p.wait()
         return proc.returncode
+
+
+@public
+def git_apply_cached_unidiff_zero_from_str(
+    patch: str,
+    cwd: str | None = None,
+) -> None:
+    cmdline = ["git", "apply", "--unidiff-zero", "--allow-empty", "--cached", "-"]
+    if DEBUG_GIT_COMMANDS:
+        print(*cmdline, flush=True)
+    try:
+        subprocess.run(
+            cmdline, input=patch, check=True, cwd=cwd, text=True, env=git_env
+        )
+    except subprocess.CalledProcessError:
+        print(patch)
+        raise
 
 
 @public
@@ -328,7 +351,9 @@ def git_amend(file_list: list[str] | tuple[str, ...] | None) -> None:
 
 
 @public
-def git_amend_with_commit_msg(commit_msg: str, file_list: list[str] | None) -> None:
+def git_amend_with_commit_msg(
+    commit_msg: str, file_list: list[str] | None = None
+) -> None:
     cmdline = [
         "git",
         "commit",
@@ -357,6 +382,35 @@ def git_commit_tree(tree: str, message: str, parents: list[str]) -> str:
     return subprocess.run(
         cmdline, input=message, text=True, stdout=subprocess.PIPE, env=git_env
     ).stdout.strip()
+
+
+@public
+def git_reset_patch_first_hunk(
+    refspec: str, file_list: list[str] | tuple[str, ...] | None = None
+) -> None:
+    """Stage the first hunk of refspec's changes by driving interactive
+    "git reset -p" with the canned answers split/yes/quit."""
+    cmdline = ["git", "reset", "-p", refspec, "--", *(file_list or ())]
+    stdin = "s\ny\nq\n"
+    if DEBUG_GIT_COMMANDS:
+        print(f"printf '%s' {repr(stdin)} |", *cmdline, flush=True)
+    subprocess.run(
+        cmdline,
+        input=stdin,
+        text=True,
+        stdout=subprocess.DEVNULL,
+        check=True,
+        env=git_env,
+    )
+
+
+@public
+def git_show_commit_subject(refspec: str) -> str:
+    cmdline = ["git", "show", "-s", "--pretty=%s", refspec]
+    if DEBUG_GIT_COMMANDS:
+        print("$", *cmdline, flush=True)
+    output = subprocess.check_output(cmdline, text=True, env=git_env).strip()
+    return output.strip()
 
 
 @public

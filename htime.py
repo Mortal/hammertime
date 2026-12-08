@@ -7,33 +7,42 @@ updated list (or a JSON result) is printed on stdout.
 """
 
 import json
+import os
 import re
 import subprocess
 import sys
 import textwrap
 from dataclasses import dataclass
-from typing import Literal, NotRequired, TypedDict
+from typing import Iterable, Iterator, Literal, NotRequired, TypedDict
 
 from cliparse import make_cliparser
 from hammertime import (
     git_amend_with_commit_msg,
     git_any_staged_changes,
     git_apply_cached_from_git_show,
+    git_apply_cached_unidiff_zero_from_str,
     git_apply_cached_recount,
     git_commit_with_same_authorship,
     git_files_with_staged_changes,
     git_is_same,
     git_merge_file,
     git_rev_parse,
+    git_rev_parse_head,
     git_rev_parse_show_toplevel,
     git_set_head,
     git_set_head_and_staging,
     git_set_staging,
     git_show_commit_message,
+    git_show_commit_subject,
     git_show_numstat,
+    git_write_tree,
 )
 
+# When set, the split/swap code prints a trace
+# of which output patch each diff hunk is assigned to.
+HTIME_DEBUG = bool(os.environ.get("HTIME_DEBUG"))
 
+# subcommand registers htime_* functions as CLI subcommands; main() dispatches.
 subcommand, main = make_cliparser(__doc__, "htime", "htime_")
 
 
@@ -164,7 +173,7 @@ def htime_write_inner(patchlines: str, oidlen: int) -> TodoEdits:
             res = {"justbelow": f"f {hammer1} {subject}".rstrip()}
         # Second hammer commit: reset the index to the original commit's tree
         # and commit it on top of hammer1, so this commit reverts the hand-edits.
-        git_set_staging(commit_hash)
+        git_set_staging(commit_hash, cwd=toplevel)
         git_commit_with_same_authorship(commit_hash)
         git_amend_with_commit_msg(revertsubject)
         hammer2 = git_rev_parse_head()
@@ -332,9 +341,25 @@ def parse_sequencer_line(
     return SequencerLine(verb, oid, sep, suffix)
 
 
+@dataclass(frozen=True)
+class MoveConflict:
+    """Why a commit cannot (yet) be moved past another todo line."""
+
+    error_prefix: str
+    error: str
+    paths: tuple[str, ...]
+
+    def __str__(self) -> str:
+        return f"{self.error_prefix}: {self.error} on {', '.join(self.paths)}"
+
+
+# Special value for MoveConflict.error, matched inside htime_swap().
+MERGE_CONFLICT_ERROR = "Merge conflict"
+
+
 def move_conflict(
     up_or_down: Literal["down", "up"], moveoid: str, lineoid: str, movefiles: list[str]
-) -> str | None:
+) -> MoveConflict | None:
     """Check whether `moveoid` can be moved past `lineoid` without changing history.
 
     Returns None if the move is safe, otherwise a human-readable reason.
@@ -371,18 +396,22 @@ def move_conflict(
                 other=f"{lineoid}:{path}",
             )
             if conflicts:
-                return f"{errmsg}: Commits cancel out on {path}"
+                return MoveConflict(error_prefix, "Commits cancel out", (path,))
             expected, expectedconflicts = git_merge_file(
                 current=f"{lineoid}:{path}",
                 base=f"{moveoid}^:{path}",
                 other=f"{moveoid}:{path}",
             )
             if expectedconflicts:
-                raise Exception(f"{errmsg}: Initial state has a conflict on {path}")
+                return MoveConflict(
+                    error_prefix, "Initial state has a conflict", (path,)
+                )
             if expected != oid:
                 # This means the patches can be applied in either order,
                 # but the result differs depending on the order.
-                return f"{errmsg}: Commits are non-commutative on {path}"
+                return MoveConflict(
+                    error_prefix, "Commits are non-commutative", (path,)
+                )
         else:
             # Move A down below B: Try to revert A on B.
             oid, conflicts = git_merge_file(
@@ -400,20 +429,24 @@ def move_conflict(
                 other=f"{lineoid}^:{path}",
             )
             if conflicts:
-                return f"{errmsg}: Commits cancel out on {path}"
+                return MoveConflict(error_prefix, "Commits cancel out", (path,))
             expected, expectedconflicts = git_merge_file(
                 current=f"{lineoid}^:{path}",
                 base=f"{moveoid}:{path}",
                 other=f"{moveoid}^:{path}",
             )
             if expectedconflicts:
-                raise Exception(f"{errmsg}: Initial state has a conflict on {path}")
+                return MoveConflict(
+                    error_prefix, "Initial state has a conflict", (path,)
+                )
             if expected != oid:
                 # This means the patches can be applied in either order,
                 # but the result differs depending on the order.
-                return f"{errmsg}: Commits are non-commutative on {path}"
+                return MoveConflict(
+                    error_prefix, "Commits are non-commutative", (path,)
+                )
     if conflict_paths:
-        return f"{errmsg}: Merge conflict on {', '.join(conflict_paths)}"
+        return MoveConflict(error_prefix, MERGE_CONFLICT_ERROR, tuple(conflict_paths))
     return None
 
 
@@ -437,7 +470,7 @@ def htime_move(lineno: int, up_or_down: Literal["down", "up"]) -> None:
     # must be jumped over together); mv: total line distance travelled.
     extra = 0
     mv = 0
-    conflictmessage: str | None = None
+    conflictmessage: MoveConflict | str | None = None
     while 0 <= ix < len(lines):
         line = parse_sequencer_line(lines[ix])
         if line is None:
@@ -464,5 +497,891 @@ def htime_move(lineno: int, up_or_down: Literal["down", "up"]) -> None:
         print(json.dumps({"movelines": mv}))
 
 
+@dataclass(frozen=True)
+class DiffLine:
+    """One line of a unified diff plus its 0-based old/new line numbers.
+
+    For '+' lines, fromline is the gap position in the old file where the
+    line is inserted; for '-' lines, toline is the gap position in the new
+    file where the removed line would have been.
+    """
+
+    diffline: str
+    fromline: int
+    toline: int
+
+
+NO_NEWLINE_MARKER = "\\ No newline at end of file\n"
+
+
+def diff_parser(lines: Iterable[str]) -> Iterator[DiffLine]:
+    """Yield a DiffLine for every hunk-body line of a single-file unified diff.
+
+    The input must start with the five header lines ("diff --git", "index",
+    "--- a/", "+++ b/") followed by one or more hunks starting with "@@ ".
+    """
+    it = iter(lines)
+    # TODO: At the moment we don't support mode changes, renames,
+    # similarity-index, or binary-diff lines.
+    diffline: str | None = next(it, None)
+    assert diffline is not None and diffline.startswith("diff --git "), diffline
+    diffline = next(it, None)
+    assert diffline is not None and diffline.startswith("index ")
+    diffline = next(it, None)
+    assert diffline is not None and diffline.startswith("--- a/"), diffline
+    diffline = next(it, None)
+    assert diffline is not None and diffline.startswith("+++ b/")
+    diffline = next(it, None)
+    assert diffline is not None and diffline.startswith("@@ ")
+    while diffline is not None:
+        mo = re.match(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@.*", diffline)
+        if mo is None:
+            raise Exception(diffline)
+        fromline_str, fromcount_str, toline_str, tocount_str = mo.groups()
+        fromline = int(fromline_str)
+        # Adjust from 1-based line numbering to 0-based line numbering
+        fromline -= 1
+        fromcount = int(fromcount_str or "1")
+        if fromcount == 0:
+            # Zero-length ranges point correctly in between lines
+            fromline += 1
+        toline = int(toline_str)
+        # Adjust from 1-based line numbering to 0-based line numbering
+        toline -= 1
+        tocount = int(tocount_str or "1")
+        if tocount == 0:
+            # Zero-length ranges point correctly in between lines
+            toline += 1
+        fromseen = 0
+        toseen = 0
+        diffline = next(it, None)
+        while fromseen < fromcount or toseen < tocount:
+            assert diffline is not None
+            # Peek to handle "no newline at end of file"
+            nextdiffline = next(it, None)
+            if nextdiffline == NO_NEWLINE_MARKER:
+                assert diffline.endswith("\n")
+                diffline = diffline.removesuffix("\n")
+                nextdiffline = next(it, None)
+            yield DiffLine(diffline, fromline + fromseen, toline + toseen)
+            if diffline.startswith("+"):
+                toseen += 1
+            elif diffline.startswith("-"):
+                fromseen += 1
+            elif diffline.startswith(" "):
+                fromseen += 1
+                toseen += 1
+            else:
+                raise Exception(diffline)
+            diffline = nextdiffline
+
+
+@dataclass(frozen=True, kw_only=True)
+class Edit:
+    # old[i1:i2] corresponds to new[j1:j2]
+    i1: int
+    i2: int | None
+    j1: int
+    j2: int | None
+    # fromlines+tolines contain trailing newlines,
+    # except possibly at the end of the file if the file is missing its final newline.
+    fromlines: tuple[str, ...] | None = None
+    tolines: tuple[str, ...] | None = None
+
+    @property
+    def eof(self) -> bool:
+        """An eof Edit means that old[i1:] equals new[j1:]. eof implies equal."""
+        if self.i2 is None:
+            assert self.j2 is None
+            assert self.fromlines is None
+            assert self.tolines is None
+            return True
+        assert self.j2 is not None
+        return False
+
+    @property
+    def equal(self) -> bool:
+        """True for an unchanged (context) range; no +/- lines attached."""
+        if self.fromlines is None:
+            assert self.tolines is None
+            return True
+        assert self.tolines is not None
+        return False
+
+    def offset(self, off: int, offj: int = 0) -> "Edit":
+        """Return a copy with the old/new ranges shifted by the given amounts."""
+        result = Edit(
+            i1=self.i1 + off,
+            i2=None if self.i2 is None else self.i2 + off,
+            j1=self.j1 + off + offj,
+            j2=None if self.j2 is None else self.j2 + off + offj,
+            fromlines=self.fromlines,
+            tolines=self.tolines,
+        )
+        return result
+
+    def net_added(self) -> int:
+        """Line-count shift this edit introduces (positive = new side is longer)."""
+        if self.i2 is None or self.j2 is None:
+            assert self.eof
+            return 0
+        return self.j2 - self.j1 - (self.i2 - self.i1)
+
+    def range_str(self) -> str:
+        """Render this edit as a unified-diff `@@ -a,b +c,d @@` range body.
+
+        Inverse of the 0-based conversion done in diff_parser: re-applies the
+        1-based numbering and the zero-length-range convention, and emits the
+        special EOF / `==` forms for eof and equal edits.
+        """
+        # Convert back to 1-based line numbering
+        i1 = self.i1 + 1
+        j1 = self.j1 + 1
+        if self.i2 is None or self.j2 is None:
+            assert self.eof
+            return f"-{i1},EOF +{j1},EOF"
+        i2 = self.i2 + 1
+        j2 = self.j2 + 1
+        # Convert back to weird zero-length range convention
+        if i1 == i2:
+            i1 -= 1
+            i2 -= 1
+        if j1 == j2:
+            j1 -= 1
+            j2 -= 1
+        if self.equal:
+            return f"-{i1},{i2 - i1}==+{j1},{j2 - j1}"
+        return f"-{i1},{i2 - i1} +{j1},{j2 - j1}"
+
+    def patchlines(self) -> str:
+        """Render this edit as a hunk body ("@@ ... @@" plus -/+ lines).
+
+        Returns "" for equal/eof edits, which carry no +/- content.
+        """
+        if self.fromlines is None or self.tolines is None:
+            return ""
+        fromlines = "".join(
+            f"-{maybe_no_newline_marker(line)}" for line in self.fromlines
+        )
+        tolines = "".join(f"+{maybe_no_newline_marker(line)}" for line in self.tolines)
+        return f"@@ {self.range_str()} @@\n{fromlines}{tolines}"
+
+
+def maybe_no_newline_marker(line: str) -> str:
+    "Insert 'No newline at end of file' marker as needed for a given diffline."
+    nl = line.find("\n")
+    if nl == -1:
+        return f"{line}\n{NO_NEWLINE_MARKER}"
+    elif nl != len(line) - 1:
+        raise Exception("maybe_no_newline_marker: unexpected newline")
+    return line
+
+
+def opcodes_from_difflines(difflines: Iterable[DiffLine]) -> Iterator[Edit]:
+    """Group a DiffLine stream into difflib-opcodes-style Edit records.
+
+    Yields one Edit per contiguous equal/change run, ending with a
+    zero-length "eof" Edit marking the end position.
+    """
+    it = iter(difflines)
+    diffline: DiffLine | None = next(it, None)
+    if diffline is None:
+        raise Exception("opcodes_from_difflines got an empty input")
+    i1 = j1 = 0
+    while diffline is not None:
+        if diffline.diffline.startswith(" "):
+            diffline = next(it, None)
+            continue
+        skipi = diffline.fromline - i1
+        skipj = diffline.toline - j1
+        assert skipi == skipj, (skipi, skipj, diffline)
+        if skipi > 0:
+            yield Edit(i1=i1, j1=j1, i2=diffline.fromline, j2=diffline.toline)
+        i1 = diffline.fromline
+        j1 = diffline.toline
+        fromlines: list[str] = []
+        tolines: list[str] = []
+        while (
+            diffline is not None
+            and not diffline.diffline.startswith(" ")
+            and diffline.fromline == i1 + len(fromlines)
+            and diffline.toline == j1 + len(tolines)
+        ):
+            if diffline.diffline.startswith("-"):
+                fromlines.append(diffline.diffline[1:])
+            else:
+                assert diffline.diffline.startswith("+")
+                tolines.append(diffline.diffline[1:])
+            diffline = next(it, None)
+        yield Edit(
+            i1=i1,
+            j1=j1,
+            i2=i1 + len(fromlines),
+            j2=j1 + len(tolines),
+            fromlines=tuple(fromlines),
+            tolines=tuple(tolines),
+        )
+        i1 += len(fromlines)
+        j1 += len(tolines)
+    # Yield special "eof" Edit (two empty ranges old[i1:] to new[j1:])
+    yield Edit(i1=i1, j1=j1, i2=None, j2=None)
+
+
+TESTS = [
+    # Test only modifying lines, not adding/removing lines,
+    # with different combinations of overlap and near-overlap.
+    (
+        "-A---A--A-AA-AA-A---A--",
+        "---B--B-B-B---B-BB-BB-B",
+    ),
+    # Common case: Only near-overlap, no actual overlap.
+    (
+        "-A---A----A---A-",
+        "---B--B--B--B---",
+    ),
+    # The next tests all start with four B,A,B,A insertions
+    # that set the counters to sum1=1, sum2=2, sum3=4, sum4=8,
+    # followed by different cases that test that the offsets
+    # are applied correctly.
+    (
+        " -AA    ---AAAAAAAA-A---",
+        "B-  BBBB---AAAAAAAA---B-",
+    ),
+    (
+        " -AA    ---AAAAAAAA---A-",
+        "B-  BBBB---AAAAAAAA-B---",
+    ),
+    (
+        " -AA    ---AAAAAAAA-A-",
+        "B-  BBBB---AAAAAAAA---",
+    ),
+    (
+        " -AA    ---AAAAAAAA---",
+        "B-  BBBB---AAAAAAAA-B-",
+    ),
+    (
+        " -AA    ---AAAAAAAA-AA--A-",
+        "B-  BBBB---AAAAAAAA--BB-B-",
+    ),
+]
+
+
+def run_tests() -> None:
+    """Self-test: split two synthetic overlapping diffs and re-apply them.
+
+    Builds three versions (v0, v1=A-applied, v2=B-applied) from the terse
+    TESTS tables, computes diffs A (v0->v1) and B (v1->v2), splits them via
+    split_diff() into four reordered patches, applies those in order, and
+    asserts the result equals v2. Run via `htime.py --test`.
+    """
+    import difflib
+
+    def apply_patch(lines: Iterable[str], edits: Iterable[Edit]) -> Iterator[str]:
+        "Only used for tests: Apply a patch to a file's lines."
+        it = iter(lines)
+        for edit in edits:
+            if edit.i2 is None:
+                assert edit.eof
+                yield from it
+                return
+            if edit.equal:
+                for _ in range(edit.i1, edit.i2):
+                    try:
+                        next_line = next(it)
+                    except StopIteration:
+                        raise Exception("lines ended before edits finish")
+                    yield next_line
+            else:
+                assert edit.fromlines is not None
+                assert edit.tolines is not None
+                for expected in edit.fromlines:
+                    try:
+                        next_line = next(it)
+                    except StopIteration:
+                        raise Exception("lines ended before edits finish")
+                    if next_line != expected:
+                        raise Exception("patch does not apply")
+                yield from edit.tolines
+
+    for line_a, line_b in TESTS:
+        # Expand the two shorthand lines into initial file (v0),
+        # file after A (v1), file after B (v2).
+        v0: list[str] = []
+        v1: list[str] = []
+        v2: list[str] = []
+        for pair in zip(line_a, line_b, strict=True):
+            if pair == ("-", "-"):
+                # Unchanged context line
+                line = f"initial {len(v0)}"
+                v0.append(f"{line}\n")
+                v1.append(f"{line}\n")
+                v2.append(f"{line}\n")
+            elif pair == ("A", "-"):
+                # Modified by A, not modified by B
+                line = f"initial {len(v0)}"
+                edit = f"{line} AAAA"
+                v0.append(f"{line}\n")
+                v1.append(f"{edit}\n")
+                v2.append(f"{edit}\n")
+            elif pair == ("-", "B"):
+                # Modified by B, not modified by A
+                line = f"initial {len(v0)}"
+                edit = f"{line} BBBB"
+                v0.append(f"{line}\n")
+                v1.append(f"{line}\n")
+                v2.append(f"{edit}\n")
+            elif pair == ("A", "A"):
+                # Inserted in A, not modified in B
+                line = f"INSERT A {len(v1)}"
+                v1.append(f"{line}\n")
+                v2.append(f"{line}\n")
+            elif pair == ("A", " "):
+                # Inserted in A, deleted in B
+                v1.append(f"INSERT A {len(v1)}\n")
+            elif pair == (" ", "B"):
+                # Inserted in B
+                v2.append(f"INSERT B {len(v2)}\n")
+            elif pair == ("A", "B"):
+                # Modified by A, then modified by B
+                v1.append(f"INSERT A {len(v1)}\n")
+                v2.append(f"INSERT B {len(v2)}\n")
+            else:
+                raise Exception(pair)
+        # Compute the two unified diffs A (v0->v1) and B (v1->v2).
+        diff_a = "".join(difflib.unified_diff(v0, v1, "a/", "b/"))
+        diff_b = "".join(difflib.unified_diff(v1, v2, "a/", "b/"))
+        dummy_header = "diff --git dummy\nindex dummy\n"
+        # Apply the diff-splitter to obtain four patches p1,p2,p3,p4.
+        a_lines = f"{dummy_header}{diff_a}".splitlines(True)
+        b_lines = f"{dummy_header}{diff_b}".splitlines(True)
+        p1, p2, p3, p4 = split_diff(a_lines, b_lines)
+        head = f"{dummy_header}--- a/\n+++ b/\n"
+        # Apply the patches in order.
+        result = v0
+        print("=" * 50)
+        print(line_a)
+        print(line_b)
+        # print(diff_a)
+        # print(diff_b)
+        a_edits = list(opcodes_from_difflines(diff_parser(a_lines)))
+        b_edits = list(opcodes_from_difflines(diff_parser(b_lines)))
+        print("A:", "  ".join(e.range_str() for e in a_edits if not e.equal))
+        print("B:", "  ".join(e.range_str() for e in b_edits if not e.equal))
+        if p1:
+            p1difflines = list(diff_parser(f"{head}{p1}".splitlines(True)))
+            p1edits = list(opcodes_from_difflines(p1difflines))
+            print("p1:", "  ".join(e.range_str() for e in p1edits if not e.equal))
+            result = "".join(apply_patch(result, p1edits)).splitlines(True)
+        if p2:
+            p2difflines = list(diff_parser(f"{head}{p2}".splitlines(True)))
+            p2edits = list(opcodes_from_difflines(p2difflines))
+            print("p2:", "  ".join(e.range_str() for e in p2edits if not e.equal))
+            result = "".join(apply_patch(result, p2edits)).splitlines(True)
+        if p3:
+            p3difflines = list(diff_parser(f"{head}{p3}".splitlines(True)))
+            p3edits = list(opcodes_from_difflines(p3difflines))
+            print("p3:", "  ".join(e.range_str() for e in p3edits if not e.equal))
+            result = "".join(apply_patch(result, p3edits)).splitlines(True)
+        if p4:
+            p4difflines = list(diff_parser(f"{head}{p4}".splitlines(True)))
+            p4edits = list(opcodes_from_difflines(p4difflines))
+            print("p4:", "  ".join(e.range_str() for e in p4edits if not e.equal))
+            result = "".join(apply_patch(result, p4edits)).splitlines(True)
+        # Ensure that the four patches result in the expected final file.
+        assert result == v2
+
+
+def split_diff(
+    diff_a: Iterable[str], diff_b: Iterable[str]
+) -> tuple[str, str, str, str]:
+    """Reorder two sequential diffs (A then B) into four patches for a swap.
+
+    Walks the two opcode streams in lockstep and assigns each non-equal hunk to
+    one of four output patches so that applying patch1..patch4 reproduces the
+    same end state while moving as much of B up above A (and A down below B) as
+    safely possible. Returns (patch1, patch2, patch3, patch4):
+
+      patch1: B hunks that move cleanly above A
+      patch2: A hunks that conflict (stay, before B's conflicting hunks)
+      patch3: B hunks that conflict (stay, after A's conflicting hunks)
+      patch4: A hunks that move cleanly below B
+
+    Each hunk's line numbers are offset (via the running sum1..sum4 net_added
+    totals) so they remain valid once the hunks are emitted in the new order.
+    """
+    it_a = opcodes_from_difflines(diff_parser(diff_a))
+    it_b = opcodes_from_difflines(diff_parser(diff_b))
+    edit_a = next(it_a)
+    edit_b = next(it_b)
+    # We create 4 output patches that should be applied in order.
+    out1: list[Edit] = []  # Edits from B that do not conflict with A
+    out2: list[Edit] = []  # Edits from A that have a conflict with B
+    out3: list[Edit] = []  # Edits from B that have a conflict with A
+    out4: list[Edit] = []  # Edits from A that do not conflict with B
+    # The edits are originally applied in the order of first A, then B.
+    # When we split edits into the four patches, we need to apply an offset
+    # to the line numbers in the hunk headers to take into account that
+    # the hunks are now applied in a different order than before.
+    # Each sum_i is the sum(edit.net_added() for edit in out_i).
+    sum1 = 0
+    sum2 = 0
+    sum3 = 0
+    sum4 = 0
+    while not edit_a.eof or not edit_b.eof:
+        # Check if non-equal edit_a's "new range" (j1..j2) fits into equal edit_b's "old range" (i1..i2).
+        # Note that if edit_b is at eof, we treat it as a half-open interval (i1..END).
+        if (
+            edit_b.equal
+            and not edit_a.equal
+            and edit_b.i1 <= edit_a.j1
+            and (
+                edit_b.i2 is None or (edit_a.j2 is not None and edit_a.j2 <= edit_b.i2)
+            )
+        ):
+            if HTIME_DEBUG:
+                print(
+                    f"out4 {edit_b.i1} <= {edit_a.j1} < {edit_a.j2} <= {edit_b.i2} {repr(edit_a.patchlines()[:60])} {sum1} {sum2} {sum3} {sum4}",
+                    file=sys.stderr,
+                )
+            # Put edit_a in the 4th list (moved down below).
+            out4.append(edit_a.offset(sum1 + sum2 + sum3, -sum2))
+            sum4 += edit_a.net_added()
+            edit_a = next(it_a)
+        # Check if non-equal edit_b's "old range" (i1..i2) fits into equal edit_a's "new range" (j1..j2).
+        # Note that if edit_a is at eof, we treat it as a half-open interval (j1..END).
+        elif (
+            edit_a.equal
+            and not edit_b.equal
+            and edit_a.j1 <= edit_b.i1
+            and (
+                edit_a.j2 is None or (edit_b.i2 is not None and edit_b.i2 <= edit_a.j2)
+            )
+        ):
+            if HTIME_DEBUG:
+                print(
+                    f"out1 {repr(edit_b.patchlines()[:60])} {sum1} {sum2} {sum3} {sum4}",
+                    file=sys.stderr,
+                )
+            # Put edit_b in the 1st list (moved up above).
+            # This hunk is now applied BEFORE all hunks in out2,3,4,
+            # so subtract those hunks from this hunk.
+            out1.append(edit_b.offset(-sum2 - sum4, -sum3))
+            sum1 += edit_b.net_added()
+            edit_b = next(it_b)
+        # Check if both edit_a and edit_b are non-equal, but edit_a's "new
+        # range" (j1..j2) ends before edit_b's "old range" (i1..i2) starts.
+        # Both ranges are in the same shared numbering, so these hunks do
+        # not overlap and edit_a can move down below edit_b (out4).
+        # (Non-equal edits always have i2 and j2 set; eof is equal.)
+        elif not edit_a.equal and not edit_b.equal and edit_a.j2 <= edit_b.i1:
+            if HTIME_DEBUG:
+                print(
+                    f"out4 {edit_b.i1} <= {edit_a.j2} {repr(edit_a.patchlines()[:60])} {sum1} {sum2} {sum3} {sum4}",
+                    file=sys.stderr,
+                )
+            out4.append(edit_a.offset(sum1 + sum2 + sum3, -sum2))
+            sum4 += edit_a.net_added()
+            edit_a = next(it_a)
+        # Same as above, but edit_b's "old range" ends first: edit_b can
+        # move up above edit_a (out1).
+        # Note that we only move the one hunk that is entirely above the
+        # other: the lower hunk stays for the next iteration, because it
+        # may still overlap a following hunk of the other diff.
+        elif not edit_a.equal and not edit_b.equal and edit_b.i2 <= edit_a.j1:
+            if HTIME_DEBUG:
+                print(
+                    f"out1 {edit_a.j1} <= {edit_b.i2} {repr(edit_b.patchlines()[:60])} {sum1} {sum2} {sum3} {sum4}",
+                    file=sys.stderr,
+                )
+            out1.append(edit_b.offset(-sum2 - sum4, -sum3))
+            sum1 += edit_b.net_added()
+            edit_b = next(it_b)
+        # Check if edit_a's "new range" (j1..j2) ends before edit_b's "old range" (i1..i2)
+        elif edit_b.i2 is None or (edit_a.j2 is not None and edit_a.j2 < edit_b.i2):
+            if not edit_a.equal:
+                if HTIME_DEBUG:
+                    print(
+                        f"out2 {repr(edit_a.patchlines()[:60])} {sum1} {sum2} {sum3} {sum4}",
+                        file=sys.stderr,
+                    )
+                # Put edit_a in the 2nd list (could not move down).
+                # This hunk is now applied AFTER all hunks in out1,
+                # so add those hunks to this hunk;
+                # also, the hunks moved from this hunk's patch to out4
+                # no longer affect the "new" offset, so subtract those from this hunk's "new" offsets.
+                out2.append(edit_a.offset(sum1, -sum4))
+                sum2 += edit_a.net_added()
+            else:
+                if HTIME_DEBUG:
+                    print(f"plain {edit_a} {edit_b}", file=sys.stderr)
+            assert not edit_a.eof
+            edit_a = next(it_a)
+        # Check if edit_b's "old range" (i1..i2) ends before edit_a's "new range" (j1..j2)
+        elif edit_a.j2 is None or (edit_b.i2 is not None and edit_b.i2 < edit_a.j2):
+            if not edit_b.equal:
+                if HTIME_DEBUG:
+                    print(
+                        f"out3 {repr(edit_b.patchlines()[:60])} {sum1} {sum2} {sum3} {sum4}",
+                        file=sys.stderr,
+                    )
+                # Put edit_b in the 3rd list (could not move up).
+                # This hunk is now applied BEFORE all hunks in out4,
+                # so subtract those hunks from this hunk.
+                out3.append(edit_b.offset(sum1 - sum4, -sum1))
+                sum3 += edit_b.net_added()
+            edit_b = next(it_b)
+        else:
+            # Advance both
+            assert not edit_a.eof and not edit_b.eof
+            assert edit_a.j2 is not None
+            assert edit_b.i2 is not None
+            # Ensure that edit_a's "new range" (j1..j2) ends at the same place as edit_b's "old range" (i1..i2)
+            assert edit_a.j2 == edit_b.i2
+            if HTIME_DEBUG:
+                print(
+                    f"both {repr(edit_a.patchlines()[:60])} {repr(edit_b.patchlines()[:60])} {sum1} {sum2} {sum3} {sum4}",
+                    file=sys.stderr,
+                )
+            if not edit_a.equal:
+                # Put edit_a in the 2nd list (could not move down).
+                out2.append(edit_a.offset(sum1, -sum4))
+                sum2 += edit_a.net_added()
+            if not edit_b.equal:
+                # Put edit_b in the 3rd list (could not move up).
+                out3.append(edit_b.offset(sum1 - sum4, -sum1))
+                sum3 += edit_b.net_added()
+            edit_a = next(it_a)
+            edit_b = next(it_b)
+    # Either out2 and out3 are both empty (everything moved),
+    # or both out2 and out3 are non-empty (two hunks overlap).
+    assert (out2 and out3) or (not out2 and not out3), (len(out2), len(out3))
+    patch1 = "".join(e.patchlines() for e in out1)
+    patch2 = "".join(e.patchlines() for e in out2)
+    patch3 = "".join(e.patchlines() for e in out3)
+    patch4 = "".join(e.patchlines() for e in out4)
+    return patch1, patch2, patch3, patch4
+
+
+def htime_split_inner(
+    firstoid: str,
+    secondoid: str,
+    firstfiles: list[str] | tuple[str, ...],
+    secondfiles: list[str] | tuple[str, ...],
+    bothfiles: list[str] | tuple[str, ...],
+    conflictpaths: list[str] | tuple[str, ...],
+) -> tuple[
+    tuple[str, str] | None,
+    tuple[str, str] | None,
+    tuple[str, str] | None,
+    tuple[str, str] | None,
+]:
+    """Split two commits so they can be swapped; return up to 4 (oid, msg) pairs.
+
+    For paths touched by both commits that would merge-conflict when reordered,
+    runs split_diff() to separate cleanly-movable hunks from conflicting ones,
+    then builds up to four commits representing (B-clean, A-conflict, B-conflict,
+    A-clean). The caller (htime_split / htime_swap) turns the returned
+    (commit_hash, subject) tuples into new todo lines; a slot is None if it had
+    no content. HEAD/index are restored before returning.
+    """
+    firstsubj = git_show_commit_subject(firstoid)
+    secondsubj = git_show_commit_subject(secondoid)
+    # This function moves HEAD around; resolve any relative revisions
+    # (e.g. "@^") to absolute oids up front so they stay valid throughout.
+    firstoid = git_rev_parse(firstoid) or firstoid
+    secondoid = git_rev_parse(secondoid) or secondoid
+    onlyfirst = [path for path in firstfiles if path not in secondfiles]
+    onlysecond = [path for path in secondfiles if path not in firstfiles]
+    moveboth = [path for path in bothfiles if path not in conflictpaths]
+    if git_any_staged_changes():
+        raise SystemExit("refuse to run when there are staged changes")
+    head_sha = git_rev_parse_head()
+    try:
+        # If the two lines are not adjacent commits, replay `second`
+        # on top of `first` to obtain `second_treespec`, the tree
+        # "as if second followed first", used for the hunk-splitting diff.
+        if git_rev_parse(f"{secondoid}^") != git_rev_parse(firstoid):
+            git_set_head_and_staging(firstoid, None)
+            if git_apply_cached_from_git_show(secondoid):
+                raise SystemExit(
+                    f"Cannot apply {secondoid} directly on top of {firstoid}"
+                )
+            second_treespec = git_write_tree()
+        else:
+            second_treespec = secondoid
+        patch1 = patch2 = patch3 = patch4 = ""
+        # fullfile: Paths with add/delete conflicts (where all edits on the file conflict).
+        fullfile = []
+        for path in conflictpaths:
+            first_parent_blob = git_rev_parse(f"{firstoid}^:{path}")
+            first_blob = git_rev_parse(f"{firstoid}:{path}")
+            second_blob = git_rev_parse(f"{second_treespec}:{path}")
+            if not first_parent_blob or not first_blob or not second_blob:
+                if HTIME_DEBUG:
+                    print(
+                        f"fullfile {bool(first_parent_blob)} {bool(first_blob)} {bool(second_blob)} {path}",
+                        file=sys.stderr,
+                    )
+                # not first_parent_blob: Added, then edited -> everything conflicts, nothing can be swapped.
+                # not first_blob: Deleted, then added -> everything conflicts, nothing can be swapped.
+                # not second_blob: Edited, then deleted -> everything conflicts, nothing can be swapped.
+                fullfile.append(path)
+            else:
+                if HTIME_DEBUG:
+                    print(f"split {firstoid} {second_treespec} {path}", file=sys.stderr)
+                with (
+                    subprocess.Popen(
+                        ("git", "diff", first_parent_blob, first_blob),
+                        text=True,
+                        stdin=subprocess.DEVNULL,
+                        stdout=subprocess.PIPE,
+                    ) as first_diff,
+                    subprocess.Popen(
+                        ("git", "diff", first_blob, second_blob),
+                        text=True,
+                        stdin=subprocess.DEVNULL,
+                        stdout=subprocess.PIPE,
+                    ) as second_diff,
+                ):
+                    assert first_diff.stdout
+                    assert second_diff.stdout
+                    p1, p2, p3, p4 = split_diff(first_diff.stdout, second_diff.stdout)
+                patchhead = (
+                    f"diff --git a/{path} b/{path}\n--- a/{path}\n+++ b/{path}\n"
+                )
+                if p1:
+                    patch1 += f"{patchhead}{p1}"
+                if p2:
+                    patch2 += f"{patchhead}{p2}"
+                if p3:
+                    patch3 += f"{patchhead}{p3}"
+                if p4:
+                    patch4 += f"{patchhead}{p4}"
+        # Now create up to four commits, in sequence:
+        # - Changes from second that do not have a conflict.
+        # - Changes from first that have a conflict.
+        # - Changes from second that have a conflict.
+        # - Changes from first that do not have a conflict.
+        git_set_head_and_staging(f"{firstoid}^", None)
+        result1: tuple[str, str] | None = None
+        result2: tuple[str, str] | None = None
+        result3: tuple[str, str] | None = None
+        result4: tuple[str, str] | None = None
+        toplevel = git_rev_parse_show_toplevel()
+        if patch1 or onlysecond or moveboth:
+            if patch1:
+                git_apply_cached_unidiff_zero_from_str(patch1)
+            if onlysecond:
+                git_set_staging(second_treespec, file_list=onlysecond, cwd=toplevel)
+            if moveboth:
+                if git_apply_cached_from_git_show(
+                    secondoid, file_list=moveboth, cwd=toplevel
+                ):
+                    raise Exception("unexpected merge conflict (moveboth a)")
+            git_commit_with_same_authorship(secondoid)
+            result1 = (git_rev_parse_head(), secondsubj)
+        if patch2 or fullfile:
+            if patch2:
+                git_apply_cached_unidiff_zero_from_str(patch2)
+            if fullfile:
+                git_apply_cached_from_git_show(
+                    firstoid, file_list=fullfile, cwd=toplevel
+                )
+            git_commit_with_same_authorship(firstoid)
+            commitmsg = f"Conflicts from: {firstsubj}"
+            git_amend_with_commit_msg(commitmsg)
+            result2 = (git_rev_parse_head(), commitmsg)
+        if patch3 or fullfile:
+            if patch3:
+                git_apply_cached_unidiff_zero_from_str(patch3)
+            if fullfile:
+                git_apply_cached_from_git_show(
+                    secondoid, file_list=fullfile, cwd=toplevel
+                )
+            git_commit_with_same_authorship(secondoid)
+            commitmsg = f"Conflicts from: {secondsubj}"
+            git_amend_with_commit_msg(commitmsg)
+            result3 = (git_rev_parse_head(), commitmsg)
+        if patch4 or onlyfirst or moveboth:
+            if patch4:
+                git_apply_cached_unidiff_zero_from_str(patch4)
+            if onlyfirst:
+                git_set_staging(firstoid, file_list=onlyfirst, cwd=toplevel)
+            if moveboth:
+                if git_apply_cached_from_git_show(
+                    firstoid, file_list=moveboth, cwd=toplevel
+                ):
+                    raise Exception("unexpected merge conflict (moveboth b)")
+            git_commit_with_same_authorship(firstoid)
+            result4 = (git_rev_parse_head(), firstsubj)
+        # The resulting file after the new four commits
+        # should be equal to the file after the original two commits.
+        assert git_is_same("@", second_treespec), (
+            f"git diff {git_rev_parse_head()} {second_treespec}"
+        )
+    finally:
+        git_set_head_and_staging(head_sha, None)
+    return result1, result2, result3, result4
+
+
+@subcommand
+def htime_split(first: str, second: str) -> None:
+    """Print replacement todo lines swapping two commits (first, then second).
+
+    If the commits can be reordered safely, emits a trivial swap; otherwise
+    splits conflicting hunks via htime_split_inner and prints the resulting
+    (commented where empty) pick lines.
+    """
+    firstfiles = [ns.path for ns in git_show_numstat(first).numstat]
+    secondfiles = [ns.path for ns in git_show_numstat(second).numstat]
+    bothfiles = [path for path in secondfiles if path in firstfiles]
+    conflictmessage = move_conflict("down", first, second, bothfiles)
+    if conflictmessage is None:
+        print(f"# Commits can be trivially swapped\npick {second}\npick {first}")
+        return
+    if conflictmessage.error != MERGE_CONFLICT_ERROR:
+        raise SystemExit(str(conflictmessage))
+    result1, result2, result3, result4 = htime_split_inner(
+        first,
+        second,
+        firstfiles,
+        secondfiles,
+        bothfiles,
+        conflictpaths=conflictmessage.paths,
+    )
+    if result1 is None:
+        print("# (nothing from 2nd commit can move up)")
+    else:
+        print(f"pick {result1[0][:12]} # {result1[1]}")
+    if result2 is None:
+        print("# (nothing from 1st commit has a conflict)")
+    else:
+        print(f"pick {result2[0][:12]} # {result2[1]}")
+    if result3 is None:
+        print("# (nothing from 2nd commit has a conflict)")
+    else:
+        print(f"pick {result3[0][:12]} # {result3[1]}")
+    if result4 is None:
+        print("# (nothing from 1st commit can move down)")
+    else:
+        print(f"pick {result4[0][:12]} # {result4[1]}")
+
+
+@subcommand
+def htime_swap(lineno: int, up_or_down: Literal["down", "up"]) -> None:
+    """Swap the given (1-indexed) line with the neighboring commit line.
+
+    If the two commits touch the same files with merge conflicts, split each
+    commit's changes to the shared files into conflicting/clean hunks and
+    emit replacement todo lines so the swap can still proceed.
+
+    If the two commits don't make overlapping edits, but simply adjacent edits
+    (e.g. commit A modifies line 10 and commit B modifies line 11),
+    then this function can be used to swap the two commits
+    without actually identifying any conflicting hunks.
+    """
+    lines = sys.stdin.read().splitlines()
+    assert 1 <= lineno <= len(lines)
+    targetline = parse_sequencer_line(lines[lineno - 1])
+    if targetline is None or not targetline.oid:
+        print(json.dumps({"message": "Please put the cursor on a 'pick' line"}))
+        return
+    dd = 1 if up_or_down == "down" else -1
+    ix = lineno - 1 + dd
+    extra = 0
+    while 0 <= ix < len(lines):
+        line = parse_sequencer_line(lines[ix])
+        if line is None:
+            extra += 1
+            ix += dd
+            continue
+        if not line.oid:
+            # exec, reset, merge -> these are dangerous
+            errmsg = f"Don't want to move past '{line.verb}' command"
+            print(json.dumps({"message": errmsg}))
+            return
+        break
+    else:
+        print(json.dumps({"message": "Nothing to swap with"}))
+        return
+    if up_or_down == "down":
+        first, second = targetline, line
+        first_lineno, second_lineno = lineno, ix + 1
+    else:
+        assert up_or_down == "up"
+        first, second = line, targetline
+        first_lineno, second_lineno = ix + 1, lineno
+    firstfiles = [ns.path for ns in git_show_numstat(first.oid).numstat]
+    secondfiles = [ns.path for ns in git_show_numstat(second.oid).numstat]
+    bothfiles = [path for path in secondfiles if path in firstfiles]
+    conflictmessage = move_conflict(up_or_down, targetline.oid, line.oid, bothfiles)
+    if HTIME_DEBUG:
+        print(
+            "move",
+            up_or_down,
+            targetline.oid,
+            line.oid,
+            bothfiles,
+            conflictmessage,
+            file=sys.stderr,
+        )
+    if conflictmessage is None:
+        print(json.dumps({"movelines": 1}))
+        return
+    if conflictmessage.error != MERGE_CONFLICT_ERROR:
+        # Only a plain merge conflict can be worked around by splitting hunks;
+        # other reasons (non-commutative, cancelling, ...) abort with a message.
+        print(json.dumps({"message": str(conflictmessage)}))
+        return
+    result1, result2, result3, result4 = htime_split_inner(
+        first.oid,
+        second.oid,
+        firstfiles,
+        secondfiles,
+        bothfiles,
+        conflictpaths=conflictmessage.paths,
+    )
+    replace_first: list[SequencerLine] = []
+    replace_second: list[SequencerLine] = []
+    if result1 is not None:
+        replace_first.append(
+            targetline.update(verb="pick ", oid=result1[0], suffix=result1[1])
+        )
+    if result2 is not None:
+        replace_first.append(
+            targetline.update(verb="pick ", oid=result2[0], suffix=result2[1])
+        )
+    if result3 is not None:
+        replace_second.append(
+            targetline.update(verb="pick ", oid=result3[0], suffix=result3[1])
+        )
+    if result4 is not None:
+        replace_second.append(
+            targetline.update(verb="pick ", oid=result4[0], suffix=result4[1])
+        )
+    # Emit a Vim command to move the cursor without updating the jump list.
+    cursormove = len(replace_first) + len(replace_second) + extra - 1
+    if up_or_down == "down":
+        movement = f"norm {cursormove}j"
+    else:
+        movement = f"norm {cursormove}k"
+    replace_second_line = {
+        "lineno": second_lineno,
+        "s": "\n".join(map(str, replace_second)),
+    }
+    replace_first_line = {
+        "lineno": first_lineno,
+        "s": "\n".join(map(str, replace_first)),
+    }
+    # Emit replacements in the order they should be applied, namely
+    # second before first, as the line numbers below the replacements
+    # may shift around.
+    replacements = [replace_second_line, replace_first_line]
+    print(json.dumps({"replacements": replacements, "command": movement}))
+
+
 if __name__ == "__main__":
-    main()
+    if sys.argv[1:] == ["--test"]:
+        run_tests()
+    else:
+        main()
