@@ -1487,15 +1487,16 @@ def cherrypick_apply(
             if git_is_same(f"{patch1}^{{tree}}", f"{aoid}^{{tree}}", cwd=cwd):
                 # The cherry-pick reproduces commit A exactly; reuse it.
                 patch1 = aoid
+        footer = f"Created by htime.py while applying {aoid} on top of {boid}"
         if r.patch2:
             git_apply_cached_unidiff_zero_from_str(r.patch2, cwd=cwd)
             git_commit_with_same_authorship(aoid, cwd=cwd)
-            git_amend_with_commit_msg("Revert unrelated changes", cwd=cwd)
+            git_amend_with_commit_msg(f"Revert unrelated changes\n\n{footer}", cwd=cwd)
             patch2 = git_rev_parse_head(cwd=cwd)
         if r.patch3:
             git_apply_cached_unidiff_zero_from_str(r.patch3, cwd=cwd)
             git_commit_with_same_authorship(aoid, cwd=cwd)
-            git_amend_with_commit_msg("Conflicts", cwd=cwd)
+            git_amend_with_commit_msg(f"Conflicts\n\n{footer}", cwd=cwd)
             patch3 = git_rev_parse_head(cwd=cwd)
     finally:
         # Restore the HEAD/index we started from, whatever happened above.
