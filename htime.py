@@ -94,9 +94,9 @@ def parse_git_patch(thepatch: str) -> tuple[str, str]:
     commit_hash = mo.group(1)
     # Peel off, in order: the commit/author/date header block, the diff body,
     # and the "---" separator, leaving just the commit message.
-    headers, sep, mainmatter = thepatch.partition("\n\n")
-    commit_message, sep, rest = mainmatter.partition("\ndiff --git ")
-    commit_message, sep, rest = commit_message.partition("\n---\n")
+    _headers, _, mainmatter = thepatch.partition("\n\n")
+    commit_message, _, _rest = mainmatter.partition("\ndiff --git ")
+    commit_message, _, _rest = commit_message.partition("\n---\n")
     return commit_hash, textwrap.dedent(commit_message.strip("\n"))
 
 
@@ -114,8 +114,7 @@ def htime_write_inner(patchlines: str, oidlen: int) -> TodoEdits:
     commit_hash_patch, commit_msg = parse_git_patch(patchlines)
     commit_hash = git_rev_parse(commit_hash_patch)
     assert commit_hash
-    head_sha = git_rev_parse("HEAD")
-    assert head_sha
+    head_sha = git_rev_parse_head()
     commit_msg_change = (
         commit_msg and git_show_commit_message(commit_hash) != commit_msg
     )
@@ -148,8 +147,7 @@ def htime_write_inner(patchlines: str, oidlen: int) -> TodoEdits:
             git_set_head(f"{commit_hash}^")
             git_commit_with_same_authorship(commit_hash)
             git_amend_with_commit_msg(commit_msg)
-            newhead = git_rev_parse("HEAD")
-            assert newhead
+            newhead = git_rev_parse_head()
             subject = commit_msg.splitlines()[0]
             res: TodoEdits = {"replace": f"pick {newhead} {subject}".rstrip()}
             print("No hand-edited files, just a commit message update")
@@ -159,8 +157,7 @@ def htime_write_inner(patchlines: str, oidlen: int) -> TodoEdits:
         git_commit_with_same_authorship(commit_hash)
         if commit_msg_change:
             git_amend_with_commit_msg(commit_msg)
-        hammer1 = git_rev_parse("HEAD")
-        assert hammer1
+        hammer1 = git_rev_parse_head()
         if commit_msg_change:
             res = {"justbelow": f"f -C {hammer1} {subject}".rstrip()}
         else:
@@ -170,8 +167,7 @@ def htime_write_inner(patchlines: str, oidlen: int) -> TodoEdits:
         git_set_staging(commit_hash)
         git_commit_with_same_authorship(commit_hash)
         git_amend_with_commit_msg(revertsubject)
-        hammer2 = git_rev_parse("HEAD")
-        assert hammer2
+        hammer2 = git_rev_parse_head()
         res["movedown"] = f"pick {hammer2} {revertsubject}".rstrip()
         return res
     finally:
@@ -323,14 +319,12 @@ def parse_sequencer_line(
             "drop",
             "l",
             "label",
-            "b",
-            "break",
             "u",
             "update-ref",
         ):
             # These are safe to move past - pretend they don't match
             return None
-        # exec, reset, merge -> these are dangerous
+        # break, exec, reset, merge -> these are dangerous
         return SequencerLine(otherverb, "", "", otherarg)
     if like:
         oid = oid[: len(like.oid)]
@@ -451,7 +445,7 @@ def htime_move(lineno: int, up_or_down: Literal["down", "up"]) -> None:
             ix += dd
             continue
         if not line.oid:
-            # exec, reset, merge -> these are dangerous
+            # break, exec, reset, merge -> these are dangerous
             conflictmessage = f"Don't want to move past '{line.verb}' command"
             break
         conflictmessage = move_conflict(up_or_down, moveoid, line.oid, movefiles)

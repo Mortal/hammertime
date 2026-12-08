@@ -95,6 +95,13 @@ def git_log_numstat(refspec: str) -> list[CommitNumstat]:
 
 
 @public
+def git_rev_parse_head() -> str:
+    res = git_rev_parse("HEAD")
+    assert res is not None
+    return res
+
+
+@public
 def git_rev_parse(refspec: str) -> str | None:
     cmdline = ["git", "rev-parse", "--quiet", "--verify", "--end-of-options", refspec]
     if DEBUG_GIT_COMMANDS:
