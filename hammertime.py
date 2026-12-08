@@ -250,7 +250,7 @@ def git_apply_cached_recount(patch: str, cwd: str | None = None) -> None:
 
 @public
 def git_commit_with_same_authorship(
-    commit_hash: str, file_list: list[str] | None = None
+    commit_hash: str, file_list: list[str] | tuple[str, ...] | None = None
 ) -> None:
     cmdline = [
         "git",
@@ -270,7 +270,7 @@ def git_commit_with_same_authorship(
 
 
 @public
-def git_amend(file_list: list[str] | None) -> None:
+def git_amend(file_list: list[str] | tuple[str, ...] | None) -> None:
     cmdline = [
         "git",
         "commit",
@@ -333,5 +333,5 @@ def git_show_commit_author_timestamp_and_message(refspec: str) -> tuple[str, str
     time_and_msg = output.split(None, 1)
     if len(time_and_msg) == 1:
         return output.strip(), ""
-    assert len(time_and_msg) == 2
-    return time_and_msg
+    time, msg = time_and_msg
+    return time, msg
