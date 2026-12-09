@@ -56,24 +56,12 @@ subcommand, main = make_cliparser(__doc__, "htime", "htime_")
 
 
 @subcommand
-def htime_open(rebaseline: str) -> None:
-    """Print the commit's diff (git show) for hand-editing.
-
-    The hand-edited diff is fed back to the "write" subcommand.
-    """
-    todo = parse_sequencer_line(rebaseline)
-    assert todo is not None
-    assert todo.oid
-    # The output of this script is shown in a fresh editor buffer,
-    # so it is OK to ignore the exit code of git show here,
-    # as git show will write a useful error on stderr if it fails.
-    subprocess.call(("git", "show", "--full-index", "--stat", "-U3", todo.oid, "--"))
-
-
-@subcommand
 def htime_write(rebaseline: str) -> None:
     """
     Read hand-edited "git show" on stdin and create new commits to replace `rebaseline`.
+
+    The input on stdin should be a hand-edited version of the output of
+    `git show --full-index --stat -U3 abcd123 --`.
 
     The `rebaseline` must be a git rebase todo line, e.g. "pick abcd123 Edit foo.c",
     and the output of this subcommand is a JSON document that can be passed
