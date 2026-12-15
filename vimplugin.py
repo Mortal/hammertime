@@ -6,10 +6,10 @@ todo buffer to htime.py on stdin and acts on its JSON output.
 
 import json
 import os
-import sys
+import shlex
 import subprocess
-from typing import Any, Literal, TYPE_CHECKING
-
+import sys
+from typing import TYPE_CHECKING, Any, Literal
 
 try:
     this_file = __file__
@@ -54,7 +54,7 @@ def htime_go() -> None:
         capture_output=True,
     )
     if proc.returncode:
-        print(proc.stderr)
+        print(f"{shlex.join(cmdline)} failed with {proc.returncode}: {proc.stderr}")
         return
     if not proc.stdout.strip():
         print("(no output??)")
