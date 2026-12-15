@@ -90,26 +90,24 @@ def htime_go(lineno: int) -> None:
     onto = git_rebase_merge_onto()
     git_common_dir = git_rev_parse_git_common_dir()
     new_git_dir = f"{git_common_dir}/htime-{int(time.time())}"
-    subprocess.check_call(
-        ("git", "clone", "--no-checkout", "--shared", "--quiet", toplevel, new_git_dir)
-    )
+    cmdline = ["git", "clone", "--no-checkout", "--shared", "--quiet", toplevel, new_git_dir]
+    if HTIME_DEBUG:
+        print("$", shlex.join(cmdline))
+    subprocess.check_call(cmdline)
 
     # Remove GIT_DIR, which is set when invoking htime go from inside the git rebase -i editor.
     # We want git to use the new git dir instead (from cwd).
     os.environ.pop("GIT_DIR", None)
 
-    subprocess.check_call(("git", "checkout", onto), cwd=new_git_dir)
+    cmdline = ["git", "-c","advice.detachedHead=false", "checkout", "--quiet", onto]
+    if HTIME_DEBUG:
+        print("$", shlex.join(cmdline))
+    subprocess.check_call(cmdline, cwd=new_git_dir)
+    cmdline = [ "git", "-c", "advice.mergeConflict=false", "-c", 'core.editor=bash -c "cat > $1"', "rebase", "-i", "@" ]
+    if HTIME_DEBUG:
+        print("$", shlex.join(cmdline))
     rr = subprocess.run(
-        (
-            "git",
-            "-c",
-            "advice.mergeConflict=false",
-            "-c",
-            'core.editor=bash -c "cat > $1"',
-            "rebase",
-            "-i",
-            "@",
-        ),
+        cmdline,
         check=False,
         input=todotext,
         text=True,
@@ -118,6 +116,8 @@ def htime_go(lineno: int) -> None:
         stderr=subprocess.DEVNULL,
     )
     rc = rr.returncode
+    if HTIME_DEBUG and rc not in (0, 1):
+        print(f"git rebase -i failed with {rc}")
     while rc == 1:
         aoid = git_rev_parse("REBASE_HEAD", cwd=new_git_dir)
         boid = git_rev_parse("HEAD", cwd=new_git_dir)
@@ -125,19 +125,30 @@ def htime_go(lineno: int) -> None:
         assert boid
         afiles = [ns.path for ns in git_show_numstat(aoid, cwd=new_git_dir).numstat]
         r = cherrypick_prepare(aoid, boid, afiles, cwd=new_git_dir)
-        subprocess.check_call(("git", "reset", "--quiet", "--hard"), cwd=new_git_dir)
+        cmdline = ["git", "reset", "--quiet", "--hard"]
+        if HTIME_DEBUG:
+            print("$", shlex.join(cmdline))
+        subprocess.check_call(cmdline, cwd=new_git_dir)
         patch1, patch2, patch3 = cherrypick_apply(aoid, boid, r, cwd=new_git_dir)
         thepatch = patch3 or patch2 or patch1
         assert thepatch
+        cmdline = ["git", "reset", "--quiet", "--hard", thepatch]
+        if HTIME_DEBUG:
+            print("$", shlex.join(cmdline))
         subprocess.check_call(
-            ("git", "reset", "--quiet", "--hard", thepatch), cwd=new_git_dir
+            cmdline, cwd=new_git_dir
         )
+        cmdline = ["git", "-c", "advice.mergeConflict=false", "rebase", "--skip"]
+        if HTIME_DEBUG:
+            print("$", shlex.join(cmdline))
         rc = subprocess.call(
-            ("git", "-c", "advice.mergeConflict=false", "rebase", "--skip"),
+            cmdline,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
             cwd=new_git_dir,
         )
+        if HTIME_DEBUG and rc not in (0, 1):
+            print(f"git rebase --skip failed with {rc}")
     if rc:
         shutil.rmtree(new_git_dir)
         raise SystemExit(rc)
