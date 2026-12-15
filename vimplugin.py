@@ -28,7 +28,7 @@ if TYPE_CHECKING:
         def command(cmd: str) -> None: ...
 
         class current:
-            buffer = [""]
+            buffer: list[str]
 
             class window:
                 cursor = (1, 0)
