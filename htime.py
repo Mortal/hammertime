@@ -93,6 +93,11 @@ def htime_go(lineno: int) -> None:
     subprocess.check_call(
         ("git", "clone", "--no-checkout", "--shared", "--quiet", toplevel, new_git_dir)
     )
+
+    # Remove GIT_DIR, which is set when invoking htime go from inside the git rebase -i editor.
+    # We want git to use the new git dir instead (from cwd).
+    os.environ.pop("GIT_DIR", None)
+
     subprocess.check_call(("git", "checkout", onto), cwd=new_git_dir)
     rr = subprocess.run(
         (
